@@ -19,6 +19,7 @@ import {
 	CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE,
 	countResponsesHistoryTokens,
 	getCompactionV2PreserveData,
+	REMOTE_COMPACTION_TIMEOUT_MS,
 	requestCompactionV2Streaming,
 	requestOpenAiRemoteCompaction,
 	requestRemoteCompaction,
@@ -1113,7 +1114,7 @@ describe("remote compaction input forwarding", () => {
 });
 
 describe("requestCompactionV2Streaming", () => {
-	test("keeps the 180-second timeout for direct helper callers", async () => {
+	test("keeps the library timeout for direct helper callers", async () => {
 		const timeoutSignal = new AbortController().signal;
 		const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeoutSignal);
 		const model = v2Model();
@@ -1125,7 +1126,7 @@ describe("requestCompactionV2Streaming", () => {
 		await requestCompactionV2Streaming(model, "test-key", v2Request(model), undefined, { fetch: fetchMock });
 
 		expect(timeoutSpy).toHaveBeenCalledTimes(1);
-		expect(timeoutSpy).toHaveBeenCalledWith(180_000);
+		expect(timeoutSpy).toHaveBeenCalledWith(REMOTE_COMPACTION_TIMEOUT_MS);
 	});
 
 	test.each([
@@ -2049,7 +2050,7 @@ describe("requestOpenAiRemoteCompaction", () => {
 		expect(body.model).toBe("azure-gpt-5-compact");
 	});
 
-	test("keeps the 180-second timeout for direct helper callers", async () => {
+	test("keeps the library timeout for direct helper callers", async () => {
 		const timeoutSignal = new AbortController().signal;
 		const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeoutSignal);
 		const fetchMock: FetchImpl = async (_input, init) => {
@@ -2062,7 +2063,7 @@ describe("requestOpenAiRemoteCompaction", () => {
 		});
 
 		expect(timeoutSpy).toHaveBeenCalledTimes(1);
-		expect(timeoutSpy).toHaveBeenCalledWith(180_000);
+		expect(timeoutSpy).toHaveBeenCalledWith(REMOTE_COMPACTION_TIMEOUT_MS);
 	});
 
 	test("a never-responding endpoint rejects with TimeoutError instead of hanging", async () => {
