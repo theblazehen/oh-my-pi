@@ -21,7 +21,7 @@ const agent = new Agent({
 	},
 });
 
-agent.subscribe((event) => {
+agent.subscribe(event => {
 	if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
 		// Stream just the new text chunk
 		process.stdout.write(event.assistantMessageEvent.delta);
@@ -219,7 +219,7 @@ await agent.waitForIdle(); // Wait for completion
 ### Events
 
 ```typescript
-const unsubscribe = agent.subscribe((event) => {
+const unsubscribe = agent.subscribe(event => {
 	console.log(event.type);
 });
 unsubscribe();
@@ -251,11 +251,13 @@ agent.followUp({
 `interruptMode` controls whether steering is watched while a tool batch runs: `"immediate"` watches every batch,
 `"blocking"` watches only batches containing an `interruptible` call, a declaratively `steeringYieldable` call, or a
 call that successfully acquires an atomic cooperative-yield reservation through `prepareSteeringYield`; `"wait"`
-watches none, deferring steering until the current turn completes. Steering hard-aborts only `interruptible` calls;
-yieldable and reserved calls instead receive `ToolCallContext.steeringSignal` to cooperate. In `"blocking"` mode,
-only not-yet-started passive waits are skipped: ordinary, yieldable, and reserved calls still execute, even in a
-mixed batch. In `"immediate"` mode, all not-yet-started calls are skipped. Messages are injected after the batch settles. A
-`prepareSteeringYield` lease must make `release()` idempotent so cleanup remains safe after the tool consumes it.
+watches only batches with an `interruptible` call and otherwise defers steering until the batch settles. Steering
+hard-aborts only `interruptible` calls; in `"immediate"` and watched `"blocking"` batches every other call instead
+receives `ToolCallContext.steeringSignal` to cooperate, while `"wait"` never raises it for steering. In every mode only
+not-yet-started passive waits are skipped: ordinary, yieldable, and reserved calls still execute, even in a mixed
+batch. Messages are injected after the batch settles. The mode governs steering only: a queued peer IRC raises the
+cooperative signal in every mode. A `prepareSteeringYield` lease must make `release()` idempotent so cleanup remains
+safe after the tool consumes it.
 
 Hosts can use `setQueuedMessageGrouping((previous, next) => boolean)` to keep adjacent companion
 records and their prompt together in `one-at-a-time` mode. Without a grouping predicate, records
@@ -280,8 +282,8 @@ Handle custom types in `convertToLlm`:
 
 ```typescript
 const agent = new Agent({
-	convertToLlm: (messages) =>
-		messages.flatMap((m) => {
+	convertToLlm: messages =>
+		messages.flatMap(m => {
 			if (m.role === "notification") return []; // Filter out
 			return [m];
 		}),
@@ -366,7 +368,7 @@ const context: AgentContext = {
 
 const config: AgentLoopConfig = {
 	model: getModel("openai", "gpt-4o"),
-	convertToLlm: (msgs) => msgs.filter((m) => ["user", "assistant", "toolResult"].includes(m.role)),
+	convertToLlm: msgs => msgs.filter(m => ["user", "assistant", "toolResult"].includes(m.role)),
 };
 
 const userMessage = { role: "user", content: "Hello", timestamp: Date.now() };
@@ -382,6 +384,7 @@ for await (const event of agentLoopContinue(context, config)) {
 ```
 
 ## Run-level telemetry
+
 Every `invoke_agent` produces two values alongside the OTEL spans:
 
 - **`AgentRunSummary`** — chat / tool / usage / cost / error counters bucketed
@@ -453,10 +456,7 @@ Callers that drive the loop multiple times (verify pass, benchmark harness)
 fold N summaries with `aggregateAgentRunSummaries` / `aggregateAgentRunCoverage`:
 
 ```typescript
-import {
-	aggregateAgentRunSummaries,
-	aggregateAgentRunCoverage,
-} from "@oh-my-pi/pi-agent";
+import { aggregateAgentRunSummaries, aggregateAgentRunCoverage } from "@oh-my-pi/pi-agent";
 
 const summaries: AgentRunSummary[] = [];
 const coverages: AgentRunCoverage[] = [];

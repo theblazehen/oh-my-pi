@@ -1,6 +1,12 @@
 import type { ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import type { TodoPhase } from "../tools/todo";
-import type { SessionEntry, SessionHeader, UsageStatistics } from "./session-entries";
+import type {
+	ModelChangeEntry,
+	SamplingChangeEntry,
+	SessionEntry,
+	SessionHeader,
+	UsageStatistics,
+} from "./session-entries";
 
 /** Selector used when the shared CLI module is the Bun worker entrypoint. */
 export const SESSION_HISTORY_WORKER_ARG = "__omp_worker_session_history";
@@ -41,6 +47,12 @@ export interface SessionHistoryPrefixState {
 	mode: string;
 	modeData?: Record<string, unknown>;
 	lastModelChangeRole?: string;
+	/** Last role assigned before the resident boundary, skipping ephemeral fallback/prewalk hops. */
+	lastAssignedModelChangeRole?: string;
+	/** Newest prefix model change when it selected a model for this session only (temporary/prewalk). */
+	sessionLocalModelChange?: ModelChangeEntry;
+	/** Compactions on the omitted active-path ancestors. */
+	compactionCount: number;
 	/** Transcript cache-reset state at the resident boundary. */
 	cacheResetPending: boolean;
 	/** Last assistant model before the resident boundary. */
@@ -73,6 +85,8 @@ export interface SessionHistoryHotWindow {
 	compactionCount: number;
 	hasAssistantHistory: boolean;
 	lastModelChangeRole?: string;
+	/** Newest sampling snapshot anywhere in the journal (sampling changes are journal-wide, not branch-scoped). */
+	latestSamplingChange?: SamplingChangeEntry;
 	/** Latest effective compaction on the active path, if any. */
 	latestCompactionId: string | null;
 	/** First entry required by the latest effective compacted context. */

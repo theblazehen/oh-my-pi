@@ -1,5 +1,14 @@
 import { coerceServiceTierByFamily } from "@oh-my-pi/pi-ai";
-import type { SessionEntry, SessionHeader } from "./session-entries";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	PREWALK_MODEL_CHANGE_ROLE,
+	TEMPORARY_MODEL_CHANGE_ROLE,
+	type ModelChangeEntry,
+	resolveSessionLeafId,
+	type SamplingChangeEntry,
+	type SessionEntry,
+	type SessionHeader,
+} from "./session-entries";
 import {
 	DEFAULT_SESSION_HISTORY_HOT_WINDOW_LIMITS,
 	type SessionHistoryCredentialPinSeed,
@@ -10,7 +19,7 @@ import {
 import { getLatestTodoPhasesFromEntries } from "../tools/todo";
 import { loadSessionFile } from "./session-loader";
 import { migrateToCurrentVersion } from "./session-migrations";
-import { addUsage, emptyUsageStatistics, entryUsage } from "./session-usage";
+import { addEntryUsage, emptyUsageStatistics } from "./session-usage";
 
 const MAX_PREVIOUS_COMPACTION_SEGMENTS = 2;
 
@@ -182,18 +191,35 @@ function derivePrefixState(entries: readonly SessionEntry[]): SessionHistoryPref
 	let mode = "none";
 	let modeData: Record<string, unknown> | undefined;
 	let lastModelChangeRole: string | undefined;
+	let lastAssignedModelChangeRole: string | undefined;
+	let lastModelChange: ModelChangeEntry | undefined;
+	let compactionCount = 0;
 	let cacheResetPending = false;
 	let lastAssistantModel: string | undefined;
+	// Mirrors buildSessionContext: a retry-fallback hop's thinking level does not outlive the hop.
+	let preFallbackThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
+	let thinkingFromFallbackHop = false;
+	let previous: SessionEntry | undefined;
 
 	for (const entry of entries) {
 		if (entry.type === "thinking_level_change") {
 			hasThinkingLevelChange = true;
 			thinkingLevel = entry.thinkingLevel ?? "off";
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
+			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
 		} else if (entry.type === "model_change") {
+			if (entry.resolvedModelIsFallback !== true) {
+				preFallbackThinking = undefined;
+			} else if (!preFallbackThinking && hasThinkingLevelChange) {
+				preFallbackThinking = { thinkingLevel, configured: configuredThinkingLevel };
+			}
 			cacheResetPending = true;
+			lastModelChange = entry;
 			const role = entry.role ?? "default";
 			lastModelChangeRole = role;
+			if (role !== EPHEMERAL_MODEL_CHANGE_ROLE && role !== PREWALK_MODEL_CHANGE_ROLE) {
+				lastAssignedModelChangeRole = role;
+			}
 			if (entry.model) {
 				models[role] = entry.model;
 				if (role === "default") hasExplicitDefaultModel = true;
@@ -206,14 +232,21 @@ function derivePrefixState(entries: readonly SessionEntry[]): SessionHistoryPref
 			lastAssistantModel = `${entry.message.provider}/${entry.message.model}`;
 			cacheResetPending = false;
 		} else if (entry.type === "compaction") {
+			compactionCount++;
 			cacheResetPending = true;
 		} else if (entry.type === "ttsr_injection") {
 			for (const name of entry.injectedRules) injectedTtsrRules.add(name);
 		} else if (entry.type === "mode_change") {
 			if ((entry.mode === "plan") !== (mode === "plan")) cacheResetPending = true;
-			mode = entry.mode;
+			// A recorded plan pause already restored the normal tools and model.
+			mode = entry.mode === "plan_paused" ? "none" : entry.mode;
 			modeData = entry.data;
 		}
+		previous = entry;
+	}
+	if (preFallbackThinking && thinkingFromFallbackHop) {
+		thinkingLevel = preFallbackThinking.thinkingLevel;
+		configuredThinkingLevel = preFallbackThinking.configured;
 	}
 
 	return {
@@ -228,6 +261,12 @@ function derivePrefixState(entries: readonly SessionEntry[]): SessionHistoryPref
 		mode,
 		modeData,
 		lastModelChangeRole,
+		lastAssignedModelChangeRole,
+		sessionLocalModelChange:
+			lastModelChange?.role === TEMPORARY_MODEL_CHANGE_ROLE || lastModelChange?.role === PREWALK_MODEL_CHANGE_ROLE
+				? lastModelChange
+				: undefined,
+		compactionCount,
 		cacheResetPending,
 		lastAssistantModel,
 		credentialPins: prefixCredentialPins(entries),
@@ -288,7 +327,7 @@ export function buildSessionHistoryHotWindow(
 	header: SessionHeader,
 	entries: readonly SessionEntry[],
 	requestedLimits: SessionHistoryHotWindowLimits = DEFAULT_SESSION_HISTORY_HOT_WINDOW_LIMITS,
-	leafId: string | null = entries.at(-1)?.id ?? null,
+	leafId: string | null = resolveSessionLeafId(entries),
 	residentFloorId?: string,
 ): SessionHistoryHotWindow {
 	const path = activePath(entries, leafId);
@@ -313,12 +352,11 @@ export function buildSessionHistoryHotWindow(
 	const fullUsage = emptyUsageStatistics();
 	let compactionCount = 0;
 	let hasAssistantHistory = false;
+	// Journal-wide (not branch-scoped) like SessionManager#latestSamplingChange.
+	let latestSamplingChange: SamplingChangeEntry | undefined;
 	for (const entry of entries) {
-		const usage = entryUsage(entry);
-		addUsage(fullUsage, usage);
-		if (usage && entry.type === "message" && entry.message.role === "toolResult") {
-			fullUsage.subagentCost += usage.cost.total;
-		}
+		if (entry.type === "sampling_change") latestSamplingChange = entry;
+		addEntryUsage(fullUsage, entry);
 		if (entry.type === "compaction") compactionCount++;
 		if (entry.type === "message" && entry.message.role === "assistant") hasAssistantHistory = true;
 	}
@@ -355,6 +393,7 @@ export function buildSessionHistoryHotWindow(
 		compactionCount,
 		hasAssistantHistory,
 		lastModelChangeRole,
+		latestSamplingChange,
 		latestCompactionId,
 		effectiveContextStartId,
 		residentStartId: residentEntries[0]?.id ?? null,

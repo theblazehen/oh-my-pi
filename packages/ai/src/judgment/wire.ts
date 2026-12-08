@@ -3,13 +3,16 @@
  * encodes, and decodes one request for each API it serves. Internal to the
  * judgment module; `native.ts` maps every judgment API to its dialect.
  */
-import type { Usage } from "../types";
+import type { ImageContent, Usage } from "../types";
+import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import type { JudgmentRequest } from "./types";
 
-/** Where one attempt posts and which bearer token it sends. */
+/** Where one attempt posts and which token it sends. */
 export interface JudgmentTarget {
 	url: string;
 	token: string;
+	/** Header that carries the bare token; unset sends `Authorization: Bearer <token>`. */
+	tokenHeader?: string;
 }
 
 /** One decoded response. */
@@ -23,22 +26,8 @@ export interface DecodedJudgment {
 	usage: Usage;
 }
 
-/**
- * Image input one judgment dialect accepts. Every cap is optional; {@link NativeJudge}
- * rejects a request exceeding one locally instead of spending an upstream call on it.
- */
-export interface JudgmentImageInput {
-	/** Accepted lowercase MIME types; unset accepts any image type. */
-	mimeTypes?: readonly string[];
-	/** Images per request. */
-	maxCount?: number;
-	/** Decoded bytes per image. */
-	maxBytes?: number;
-	/** Decoded bytes across all images. */
-	maxTotalBytes?: number;
-	/** Pixels per image, when the image header reports dimensions. */
-	maxPixels?: number;
-}
+/** Image assets kept separately from judgment state for asset-aware native wires. */
+export type JudgmentImageAssets = Readonly<Record<string, ImageContent>>;
 
 /** How one judgment API addresses, encodes, and decodes a request. */
 export interface JudgmentWire {
@@ -47,12 +36,22 @@ export interface JudgmentWire {
 	 * Throws when the credential cannot address the endpoint (e.g. no account id).
 	 */
 	target(baseUrl: string, model: string, key: string): JudgmentTarget;
-	/** Request body for `model`. */
-	encode(request: JudgmentRequest, model: string): unknown;
+	/** Request body for `model`, with optional asset context for dialects that preserve references. */
+	encode(request: JudgmentRequest, model: string, imageAssets?: JudgmentImageAssets): Record<string, unknown>;
+	/** Headers this dialect adds to requests that carry images. */
+	imageHeaders?: Readonly<Record<string, string>>;
 	/** Image input this dialect accepts; absent means text-only. */
 	images?: JudgmentImageInput;
-	/** The response's answers and usage; `undefined` when the payload is not this API's response shape. */
-	decode(payload: unknown): DecodedJudgment | undefined;
+	/** Whether raw asset maps can be transported without loss by this dialect. */
+	supportsImageAssets?: boolean;
+	/** Whether image support must be enabled explicitly for direct NativeJudge construction. */
+	imagesRequireOptIn?: boolean;
+	/** Whether this wire drops per-image detail metadata. */
+	ignoresImageDetail?: boolean;
+	/** Whether this dialect forwards `box` questions; others reject them before sending. */
+	boxes?: boolean;
+	/** The response's answers and usage for `request`; `undefined` when the payload is not this API's response shape. */
+	decode(payload: unknown, request: JudgmentRequest): DecodedJudgment | undefined;
 }
 
 /** `value` when it is a finite number. */

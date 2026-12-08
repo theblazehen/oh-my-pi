@@ -11,11 +11,34 @@
  */
 
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import type { SessionEntry } from "../session/session-entries";
+import { type SessionEntry, type SessionHeader, TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../session/session-entries";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
 
-export interface ReadonlySessionManagerLike {
-	getAllEntries(): Promise<SessionEntry[]>;
+/** Finds the first retainable entry, skipping the transcript copied into this `/tan` fork. */
+export function retentionStart(entries: readonly SessionEntry[], header?: SessionHeader | null): number {
+	if (!header?.parentSession) return 0;
+	return (
+		entries.findLastIndex(
+			entry =>
+				entry.type === "custom" && entry.customType === TAN_FORK_BOUNDARY_CUSTOM_TYPE && entry.data === header.id,
+		) + 1
+	);
+}
+
+/** Session reads the memory backends make: the resident window plus on-demand complete history. */
+export interface TranscriptEntrySource {
+	getEntries(): readonly SessionEntry[];
+	hasColdHistory?(): boolean;
+	getAllEntries?(): Promise<readonly SessionEntry[]>;
+}
+
+/**
+ * Every journal entry. A large session keeps compacted history cold outside memory; only then
+ * is the complete journal hydrated, otherwise the resident entries already are all of it.
+ */
+export async function loadTranscriptEntries(source: TranscriptEntrySource): Promise<readonly SessionEntry[]> {
+	if (source.hasColdHistory?.() && source.getAllEntries) return source.getAllEntries();
+	return source.getEntries();
 }
 
 /**
@@ -32,10 +55,11 @@ export interface ReadonlySessionManagerLike {
  *   toolCall blocks are intentionally dropped: the user never saw them, so
  *   retaining them would prime recall on internal monologue.
  */
-export async function extractMessages(sessionManager: ReadonlySessionManagerLike): Promise<HindsightMessage[]> {
+export function extractMessages(entries: readonly SessionEntry[], start = 0): HindsightMessage[] {
 	const messages: HindsightMessage[] = [];
 
-	for (const entry of await sessionManager.getAllEntries()) {
+	for (let i = start; i < entries.length; i++) {
+		const entry = entries[i]!;
 		if (entry.type !== "message") continue;
 		const msg = entry.message;
 		const role = msg.role;
@@ -50,14 +74,14 @@ export async function extractMessages(sessionManager: ReadonlySessionManagerLike
 }
 
 /**
- * Count user turns exactly as `extractMessages(sessionManager).filter(m => m.role === "user").length`,
- * over the full history like `extractMessages`, without extracting assistant text or allocating the
- * message list. Not memoized: messages may be rewritten in place (e.g. image stripping), so each call
- * re-inspects current content.
+ * Count user turns exactly as `extractMessages(entries, start).filter(m => m.role === "user").length`,
+ * without extracting assistant text or allocating the message list. Not memoized: messages may be
+ * rewritten in place (e.g. image stripping), so each call re-inspects current content.
  */
-export async function countUserTurns(sessionManager: ReadonlySessionManagerLike): Promise<number> {
+export function countUserTurns(entries: readonly SessionEntry[], start = 0): number {
 	let count = 0;
-	for (const entry of await sessionManager.getAllEntries()) {
+	for (let i = start; i < entries.length; i++) {
+		const entry = entries[i]!;
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
 		if (hasSubstantiveContent(extractUserText(entry.message))) count++;
 	}

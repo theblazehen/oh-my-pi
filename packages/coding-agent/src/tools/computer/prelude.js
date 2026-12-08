@@ -1,20 +1,6 @@
 {
-	const validateOptions = (label, options) => {
-		if (options === undefined) return {};
-		if (options === null || typeof options !== "object" || Array.isArray(options)) {
-			throw new TypeError(`${label}() expects an options object`);
-		}
-		return options;
-	};
-	const serializeFunction = (label, fn) => {
-		const source = String(fn);
-		if (source.includes("[native code]")) {
-			throw new TypeError(
-				`${label} cannot serialize a native or bound function; pass an arrow or function expression`,
-			);
-		}
-		return source;
-	};
+	/* COMPUTER_OPTION_VALIDATOR */
+	/* PRELUDE_ARGUMENTS */
 	const encodeArg = (label, value) => {
 		if (typeof value === "function") return { __omp_fn: serializeFunction(label, value) };
 		if (value instanceof RegExp) return { __omp_re: { source: value.source, flags: value.flags } };
@@ -27,8 +13,16 @@
 	};
 	const invoke = async (action, options) => {
 		const response = await globalThis.__omp_prelude__("computer", { ...options, action });
-		if (response && typeof response.text === "string" && response.text.length > 0) {
-			globalThis.__omp_display__(response.text);
+		const failure = response?.hasError ? response.details?.error : undefined;
+		let text = typeof response?.text === "string" ? response.text : "";
+		// The result ends with the failure's `name: message` line for direct calls; the error thrown below carries it here.
+		const failureLine = failure ? `${failure.name}: ${failure.message}` : undefined;
+		if (failureLine && text.endsWith(failureLine)) text = text.slice(0, -failureLine.length);
+		if (text.length > 0) globalThis.__omp_log__("log", text);
+		if (response?.hasError) {
+			const error = new Error(response.details?.error?.message ?? response.text);
+			error.name = response.details?.error?.name ?? "Error";
+			throw error;
 		}
 		return response && typeof response.details === "object" && response.details !== null ? response.details : {};
 	};
@@ -66,11 +60,13 @@
 	const elementValueMethods = [
 		"value",
 		"setValue",
+		"selectText",
 		"bounds",
 		"attributes",
 		"actions",
 		"perform",
 		"press",
+		"type",
 		"click",
 		"doubleClick",
 		"focus",
@@ -152,6 +148,28 @@
 		defineElementMethods(handle, ref);
 		return Object.freeze(handle);
 	};
+	// Option names each intent helper (`win.act`, `win.expect`) takes, mapped to the host call's parameter names.
+	const intentOptions = {
+		act: { type: "type", setValue: "setValue", threshold: "threshold", dryRun: "dry_run" },
+		expect: { threshold: "threshold" },
+	};
+	const intentCall = async (method, window, field, text, options) => {
+		const label = `win.${method}`;
+		if (typeof text !== "string" || text.trim() === "") {
+			throw new TypeError(`${label}() expects a non-empty ${field} string`);
+		}
+		const opts = validateOptions(label, options);
+		const message = unknownOptionsMessage(opts, Object.keys(intentOptions[method]), label);
+		if (message) {
+			const error = new Error(message);
+			error.name = "ToolError";
+			throw error;
+		}
+		const parameters = { window, [field]: text };
+		for (const key in opts) if (opts[key] !== undefined) parameters[intentOptions[method][key]] = opts[key];
+		const details = await invoke(method, parameters);
+		return details.value;
+	};
 	const makeWindow = snapshot => {
 		const win = {};
 		copyFields(win, windowFields, snapshot);
@@ -171,7 +189,7 @@
 			foundElements((await callValue(via(step("find", [query])))).map(makeElement)),
 		);
 		// A non-silent observe() already printed its tree; `ax` stays readable but is left out
-		// of display, spread and serialization, so a trailing `await win.observe()` shows it once.
+		// of printing, spread and serialization, so a trailing `await win.observe()` shows it once.
 		defineMethod(win, "observe", async options => {
 			const silent = Boolean(options?.silent);
 			const observation = await callValue(via(step("observe", [options])));
@@ -181,6 +199,10 @@
 			return observation;
 		});
 		defineMethod(win, "ref", makeRef);
+		defineMethod(win, "act", (intent, options) => intentCall("act", snapshot.id, "intent", intent, options));
+		defineMethod(win, "expect", (condition, options) =>
+			intentCall("expect", snapshot.id, "condition", condition, options),
+		);
 		return Object.freeze(win);
 	};
 	const resolveWindow = async chain => {
@@ -204,12 +226,18 @@
 	defineValueMethods(computer, desktopValueMethods, next => [next]);
 	computer.display = async selector => makeDisplay(await callValue([step("display", [selector])]));
 	for (const [namespace, methods] of [
-		["apps", ["list", "open"]],
+		["apps", ["list"]],
 		["control", ["acquire", "release", "state"]],
 	]) {
 		const nested = {};
 		for (const method of methods)
 			defineMethod(nested, method, (...args) => callValue([step(`${namespace}.${method}`, args)]));
+		if (namespace === "apps") {
+			defineMethod(nested, "open", async (...args) => {
+				const app = await callValue([step("apps.open", args)]);
+				return app?.window ? { ...app, window: makeWindow(app.window) } : app;
+			});
+		}
 		computer[namespace] = Object.freeze(nested);
 	}
 	computer.window = selector => resolveWindow([step("window", [selector])]);
@@ -226,12 +254,29 @@
 			throw new TypeError("computer.run() expects a function or code string");
 		}
 		const opts = validateOptions("computer.run", options);
+		const allowed = ["args", "read_only", "timeout"];
+		const message = unknownOptionsMessage(opts, allowed, "computer.run");
+		if (message) {
+			const error = new Error(message);
+			// Match the host's strict-option ToolError rather than the facade's argument-shape TypeErrors.
+			error.name = "ToolError";
+			throw error;
+		}
+		const args = opts.args ?? [];
+		if (typeof fnOrCode === "string" && (!Array.isArray(args) || args.length > 0)) {
+			throw new TypeError("computer.run() passes args only to a function; a code string receives none");
+		}
+		if (!Array.isArray(args)) {
+			throw new TypeError(
+				"computer.run() args must be an array of the function's arguments after its scope: computer.run(async ({ desktop }, path) => …, { args: [path] })",
+			);
+		}
 		const parameters = {};
 		if (opts.read_only !== undefined) parameters.read_only = opts.read_only;
 		if (opts.timeout !== undefined) parameters.timeout = opts.timeout;
 		if (typeof fnOrCode === "function") {
 			parameters.fn = serializeFunction("computer.run()", fnOrCode);
-			parameters.args = encodeArgs("computer.run() argument", Array.isArray(opts.args) ? opts.args : []);
+			parameters.args = encodeArgs("computer.run() argument", args);
 		} else {
 			parameters.code = fnOrCode;
 		}

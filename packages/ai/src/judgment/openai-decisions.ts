@@ -20,9 +20,10 @@
  * tokens only, so cost is priced from the catalog model.
  */
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import * as AIError from "../error";
 import { embeddedImageDataUrl } from "../images/shared";
 import predicateTemplate from "./openai-decisions-predicate.md" with { type: "text" };
-import { type Answer, type Question, tokenUsage } from "./types";
+import { type Answer, idMap, type Question, tokenUsage } from "./types";
 import { finiteNumber, type JudgmentWire } from "./wire";
 
 type DecisionQuestion =
@@ -60,6 +61,8 @@ function encodeQuestion(name: string, question: Question): DecisionQuestion {
 				instructions: question.instructions,
 				levels: question.criteria.map(label => ({ label })),
 			};
+		case "box":
+			throw new AIError.ValidationError(`OpenAI Decisions has no box question type (question "${name}")`);
 	}
 }
 
@@ -128,7 +131,7 @@ export const openaiDecisionsWire: JudgmentWire = {
 	},
 	decode(payload) {
 		if (!isRecord(payload) || !Array.isArray(payload.answers)) return undefined;
-		const answers: Record<string, Answer> = {};
+		const answers: Record<string, Answer> = idMap();
 		const refused: string[] = [];
 		for (const entry of payload.answers) {
 			if (!isRecord(entry) || typeof entry.name !== "string") continue;
@@ -139,12 +142,16 @@ export const openaiDecisionsWire: JudgmentWire = {
 			const answer = decodeAnswer(entry);
 			if (answer) answers[entry.name] = answer;
 		}
+		// Responses-style keys first; gateways such as Bifrost report chat-style `prompt_tokens`/`completion_tokens`.
 		const usage = isRecord(payload.usage) ? payload.usage : {};
 		return {
 			model: typeof payload.model === "string" ? payload.model : undefined,
 			answers,
 			refused,
-			usage: tokenUsage(finiteNumber(usage.input_tokens), finiteNumber(usage.output_tokens)),
+			usage: tokenUsage(
+				finiteNumber(usage.input_tokens) ?? finiteNumber(usage.prompt_tokens),
+				finiteNumber(usage.output_tokens) ?? finiteNumber(usage.completion_tokens),
+			),
 		};
 	},
 };

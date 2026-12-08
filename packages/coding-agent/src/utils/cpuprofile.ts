@@ -11,10 +11,11 @@
  * - `(idle)` time excluded from on-CPU totals
  * - a profile-wide "top functions by self time" table
  *
- * Consumed by the read tool: `*.cpuprofile` reads show the summary, `:raw`
- * returns the original JSON.
+ * Consumed by the read tool: whole-file `*.cpuprofile` reads show the summary;
+ * `:raw` and line selectors read the original JSON.
  */
 
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { formatPct, mergeInto, type ProfileNode, type RenderTreeContext, renderProfileNode } from "./profile-tree";
 
 /** Matches paths the read tool should treat as V8 CPU profiles. */
@@ -44,10 +45,6 @@ export interface CpuProfile {
 	endTime: number;
 	samples?: number[];
 	timeDeltas?: number[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
 }
 
 /**
@@ -230,6 +227,44 @@ export function renderCpuProfile(text: string): string | null {
 	}
 
 	out.push("");
-	out.push("[Summarized view of a V8 .cpuprofile. Use ':raw' to read the original JSON.]");
+	out.push("[Summarized view of a V8 .cpuprofile. Use ':raw' or a line range to read the original JSON.]");
 	return out.join("\n");
+}
+
+/**
+ * Convert a V8 CPU profile to folded stacks (`root;…;leaf <µs>` per line, the
+ * input of flamegraph.pl, inferno, and speedscope), weighted by on-CPU self
+ * microseconds with idle time excluded. Returns null when `text` is not a CPU profile.
+ */
+export function cpuProfileToFolded(text: string): string | null {
+	const profile = parseCpuProfile(text);
+	if (!profile) return null;
+	const byId = new Map<number, CpuProfileNode>();
+	const parent = new Map<number, number>();
+	for (const node of profile.nodes) {
+		byId.set(node.id, node);
+		for (const child of node.children ?? []) parent.set(child, node.id);
+	}
+	const stacks = new Map<string, number>();
+	for (const [id, micros] of selfMicros(profile)) {
+		const leaf = byId.get(id);
+		if (!leaf || micros <= 0 || leaf.callFrame.functionName === IDLE_FRAME) continue;
+		const frames: string[] = [];
+		const seen = new Set<number>();
+		for (let cur: number | undefined = id; cur !== undefined && !seen.has(cur); cur = parent.get(cur)) {
+			seen.add(cur);
+			const node = byId.get(cur);
+			if (!node || node.callFrame.functionName === ROOT_FRAME) continue;
+			frames.push(frameLabel(node.callFrame).replaceAll(";", ","));
+		}
+		if (frames.length === 0) continue;
+		const stack = frames.reverse().join(";");
+		stacks.set(stack, (stacks.get(stack) ?? 0) + micros);
+	}
+	const lines: string[] = [];
+	for (const [stack, micros] of stacks) {
+		const rounded = Math.round(micros);
+		if (rounded > 0) lines.push(`${stack} ${rounded}`);
+	}
+	return lines.length > 0 ? `${lines.join("\n")}\n` : "";
 }

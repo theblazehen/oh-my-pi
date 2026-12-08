@@ -2,15 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as picker from "@oh-my-pi/pi-tui/apps/session-picker";
 import { isSubcommand, resolveCliArgv } from "@oh-my-pi/pi-coding-agent/cli-commands";
 import Sessions from "@oh-my-pi/pi-coding-agent/commands/sessions";
-import * as theme from "@oh-my-pi/pi-tui/theme";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as workers from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
+import * as theme from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import * as utils from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
+import * as picker from "../src/cli/session-picker";
 
 class CommandExit extends Error {
 	constructor(readonly code: number | string | null | undefined) {
@@ -58,7 +59,8 @@ describe("omp sessions command", () => {
 		await Promise.all([fs.mkdir(sourceCwd), fs.mkdir(targetCwd)]);
 		selected = session(targetCwd, "original-session");
 		vi.spyOn(process, "cwd").mockReturnValue(sourceCwd);
-		vi.spyOn(theme, "initTheme").mockResolvedValue(undefined);
+		vi.spyOn(theme, "ensureTheme").mockReturnValue(undefined);
+		vi.spyOn(KeybindingsManager, "create").mockReturnValue(undefined as never);
 		vi.spyOn(SessionManager, "listAll").mockResolvedValue([session(sourceCwd, "local-session"), selected]);
 		vi.spyOn(picker, "selectSession").mockResolvedValue(selected);
 		vi.spyOn(workers, "workerEnvFromParent").mockReturnValue({});
@@ -103,22 +105,18 @@ describe("omp sessions command", () => {
 		});
 	}
 
-	it("cancels without launching an agent and keeps folder/global scope datasets distinct", async () => {
+	it("cancels without launching an agent and browses every project's sessions", async () => {
 		vi.spyOn(picker, "selectSession").mockResolvedValue(null);
 		await expect(command().run()).rejects.toEqual(new CommandExit(0));
 		expect(picker.selectSession).toHaveBeenCalledWith(
-			[expect.objectContaining({ id: "local-session", cwd: sourceCwd })],
-			expect.objectContaining({
-				initialScope: "all",
-				preview: true,
-				allSessions: [expect.objectContaining({ id: "local-session" }), selected],
-			}),
+			[expect.objectContaining({ id: "local-session", cwd: sourceCwd }), selected],
+			expect.objectContaining({ title: "Sessions", showCwd: true, allowGlobalScope: false }),
 			expect.objectContaining({
 				loadPinnedIds: expect.any(Function),
 				loadHistoryMatcher: expect.any(Function),
 				deleteSession: expect.any(Function),
-				loadAllSessions: expect.any(Function),
-				createPreview: expect.any(Function),
+				renameSession: expect.any(Function),
+				setSessionPinned: expect.any(Function),
 			}),
 		);
 		expect(Bun.spawn).not.toHaveBeenCalled();

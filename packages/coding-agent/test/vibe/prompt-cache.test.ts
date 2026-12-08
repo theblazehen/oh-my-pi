@@ -3,6 +3,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import * as autoThinking from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -11,9 +12,10 @@ import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+
+import { vibeParent } from "../helpers/Ucodingagen20";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -23,8 +25,12 @@ afterEach(() => {
 });
 
 it("shares Vibe sibling cache routing by worker type while keeping conversations separate", async () => {
-	using directory = TempDir.createSync("@omp-vibe-cache-");
+	using directory = TempDir.createSync("omp-vibe-cache-");
 	vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
+	// Task workers classify each turn's difficulty through the judge role, whose native backends
+	// retry a failed request with backoff; fail the classification outright, as offline, so each
+	// worker falls back to its provisional level at once.
+	vi.spyOn(autoThinking, "classifyDifficulty").mockRejectedValue(new Error("Network is disabled in this test"));
 	const authStorage = await AuthStorage.create(directory.join("auth.db"));
 	authStorage.keys.setRuntime("muse-code", JSON.stringify({ oauthAccessToken: "test-oauth", apiKey: "test-key" }));
 	const modelId = "muse-spark-1.3-contributor";
@@ -40,25 +46,19 @@ it("shares Vibe sibling cache routing by worker type while keeping conversations
 		"compaction.enabled": false,
 	});
 	const manager = new AsyncJobManager({ onJobComplete: () => {} });
-	const parent = {
+	const parent = vibeParent(manager, {
 		cwd: directory.path(),
 		settings,
 		authStorage,
 		modelRegistry,
-		asyncJobManager: manager,
-		getSessionId: () => "vibe-parent-session",
-		getSessionFile: () => null,
-		getArtifactsDir: () => null,
 		getPromptCacheKey: () => "parent-cache-lineage",
-		taskDepth: 0,
-		enableLsp: false,
 		contextFiles: [],
 		skills: [],
 		promptTemplates: [],
 		rules: [],
 		extensionPaths: [],
 		customToolPaths: [],
-	} as unknown as ToolSession;
+	});
 	const sessions: AgentSession[] = [];
 	const realCreateSession = sdk.createAgentSession;
 	vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
@@ -68,7 +68,7 @@ it("shares Vibe sibling cache routing by worker type while keeping conversations
 	});
 	const requests: Array<{ key: unknown; sessionId: string | undefined }> = [];
 	const mock = createMockModel({
-		handler: { content: [{ type: "toolCall", name: "yield", arguments: { data: { findings: [] } } }] },
+		handler: { content: ["No findings."] },
 	});
 	const realStreamFactory = settingsStream.createSettingsAwareStreamFn;
 	vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((streamSettings, _base, slow) =>

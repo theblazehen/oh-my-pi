@@ -1,4 +1,5 @@
 import type { Usage } from "@oh-my-pi/pi-ai";
+import { type AiuCall, callAiu } from "./aiu-billing";
 import type { SessionEntry, UsageStatistics } from "./session-entries";
 
 /** Create an empty aggregate matching the persisted session usage contract. */
@@ -15,6 +16,8 @@ export function emptyUsageStatistics(): UsageStatistics {
 		premiumRequests: 0,
 		cost: 0,
 		subagentCost: 0,
+		aiuNano: 0,
+		aiuUnknownCalls: 0,
 	};
 }
 
@@ -48,4 +51,28 @@ export function addUsage(target: UsageStatistics, usage: Usage | undefined): voi
 	target.orchestrationCacheRead += usage.orchestration?.cacheRead ?? 0;
 	target.premiumRequests += usage.premiumRequests ?? 0;
 	target.cost += usage.cost.total;
+}
+
+/**
+ * Fold one journal entry into a session aggregate: its usage, the subagent
+ * share completed `task` results carry, and its credit (AIU) meter.
+ */
+export function addEntryUsage(target: UsageStatistics, entry: SessionEntry): void {
+	const usage = entryUsage(entry);
+	addUsage(target, usage);
+	// Completed `task` results carry the child's spend; tracked apart so the
+	// status line can split the session's own cost from its subagents'.
+	if (usage && entry.type === "message" && entry.message.role === "toolResult") {
+		target.subagentCost += usage.cost.total;
+	}
+	// Credits count only where calls are recorded; a reset fork's copies had theirs cleared.
+	const call: AiuCall | undefined =
+		entry.type === "model_usage"
+			? entry
+			: entry.type === "message" && entry.message.role === "assistant"
+				? entry.message
+				: undefined;
+	const aiu = call ? callAiu(call) : undefined;
+	if (aiu === "unknown") target.aiuUnknownCalls++;
+	else if (aiu !== undefined) target.aiuNano += aiu;
 }

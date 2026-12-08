@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -12,23 +13,192 @@ import {
 import { listSessions } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile, STREAM_LOAD_THRESHOLD_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getLatestTodoPhasesFromEntries, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { getLatestTodoPhasesFromEntries, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { getBlobsDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
 class CountingMemorySessionStorage extends MemorySessionStorage {
 	writeTextSyncCalls = 0;
-
 	override writeTextSync(filePath: string, content: string): void {
 		this.writeTextSyncCalls++;
 		super.writeTextSync(filePath, content);
 	}
 }
+
+const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const assistant = (text: string) => ({
+	role: "assistant" as const,
+	content: [{ type: "text" as const, text }],
+	api: model.api,
+	provider: model.provider,
+	model: model.id,
+	usage: {
+		input: 1,
+		output: 1,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 2,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	},
+	stopReason: "stop" as const,
+	timestamp: 2,
+});
+const jsonl = (entries: object[]) => entries.map(e => `${JSON.stringify(e)}\n`).join("");
+const ts = (s: number) => `2026-01-01T00:00:0${s}.000Z`;
+const compaction = (id: string, parentId: string, summary: string, extra: object = {}) => ({
+	type: "compaction",
+	id,
+	parentId,
+	timestamp: ts(2),
+	summary,
+	firstKeptEntryId: parentId,
+	tokensBefore: 1000,
+	...extra,
+});
+
+function memorySession() {
+	const storage = new CountingMemorySessionStorage();
+	const session = SessionManager.create("/work", "/sessions", storage);
+	const rootId = session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+	session.appendMessage(assistant("hi"));
+	return { storage, session, rootId };
+}
+
+describe("large session memory guards", () => {
+	let tempDir: string | undefined;
+	afterEach(() => {
+		if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+		tempDir = undefined;
+	});
+
+	it("does not rewrite an already-current session during sync flush", () => {
+		const { storage, session } = memorySession();
+		storage.writeTextSyncCalls = 0;
+		session.flushSync();
+		expect(storage.writeTextSyncCalls).toBe(0);
+	});
+
+	it("elides superseded compactions only in the forward transcript", async () => {
+		const { storage, session, rootId } = memorySession();
+		const firstSummary = `first-${"x".repeat(4096)}`;
+		const secondSummary = `second-${"y".repeat(4096)}`;
+		const archivedFrame = btoa("archived frame");
+		const replacementHistory = [
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "Preserved user" }] },
+		];
+		const firstPreserve = {
+			openaiRemoteCompaction: { provider: "openai", replacementHistory },
+			[snapcompact.PRESERVE_KEY]: {
+				frames: [{ data: archivedFrame, mimeType: "image/png", cols: 10, rows: 10, chars: 14 }],
+				totalChars: 14,
+				truncatedChars: 0,
+				textHead: "archived",
+				textTail: "frame",
+			},
+		};
+		const firstId = session.appendCompaction(firstSummary, undefined, rootId, 1000, { preserveData: firstPreserve });
+		const rewindId = session.appendMessage({ role: "user", content: "between compactions", timestamp: 3 });
+		session.appendCompaction(secondSummary, undefined, rewindId, 2000);
+		await session.flush();
+
+		expect(session.getEntry(firstId)).toMatchObject({ summary: firstSummary, preserveData: firstPreserve });
+		const superseded = session
+			.buildSessionContext({ transcript: true })
+			.messages.find(m => m.role === "compactionSummary");
+		if (superseded?.role !== "compactionSummary") throw new Error("Expected superseded transcript compaction");
+		expect(superseded.summary).toContain("Superseded compaction");
+		expect((superseded.blocks ?? []).some(block => block.type === "image")).toBeFalse();
+
+		session.branch(rewindId);
+		const rewound = session.buildSessionContext().messages[0];
+		if (rewound?.role !== "compactionSummary") throw new Error("Expected rewound compaction summary");
+		expect(rewound.summary).toBe(firstSummary);
+		expect(rewound.providerPayload).toEqual({
+			type: "openaiResponsesHistory",
+			provider: "openai",
+			items: replacementHistory,
+		});
+		expect(rewound.blocks?.find(block => block.type === "image")).toMatchObject({ data: archivedFrame });
+
+		const persisted = await storage.readText(session.getSessionFile()!);
+		for (const s of [firstSummary, archivedFrame, secondSummary]) expect(persisted).toContain(s);
+	});
+
+	it("preserves sibling-branch compactions when a newer compaction lands on another branch", () => {
+		const { session, rootId } = memorySession();
+		const summaryA = `branch-a-${"x".repeat(1024)}`;
+		const preserveA = { openaiRemoteCompaction: { provider: "anthropic", replacementHistory: [] } };
+		const idA = session.appendCompaction(summaryA, undefined, rootId, 1000, { preserveData: preserveA });
+		session.branch(rootId);
+		session.appendMessage(assistant("branch B reply"));
+		const summaryB = `branch-b-${"y".repeat(1024)}`;
+		session.appendCompaction(summaryB, undefined, rootId, 1000);
+
+		expect(session.getEntry(idA)).toMatchObject({ summary: summaryA, preserveData: preserveA });
+		expect(session.getEntries().filter(e => e.type === "compaction" && e.summary === summaryB)).toHaveLength(1);
+	});
+
+	it("streams large session files without discarding historical or sibling-branch compactions", async () => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-large-session-"));
+		const file = path.join(tempDir, "large.jsonl");
+		const summaries = {
+			ca: "branch-a",
+			cb1: `old-${"x".repeat(5 * 1024 * 1024)}`,
+			cb2: `latest-${"y".repeat(5 * 1024 * 1024)}`,
+		};
+		const preserveA = { openaiRemoteCompaction: { provider: "anthropic", replacementHistory: [] } };
+		fs.writeFileSync(
+			file,
+			jsonl([
+				{ type: "session", version: 3, id: "sess", timestamp: ts(0), cwd: tempDir },
+				{
+					type: "message",
+					id: "u1",
+					parentId: null,
+					timestamp: ts(1),
+					message: { role: "user", content: "hi", timestamp: 1 },
+				},
+				compaction("ca", "u1", summaries.ca, { preserveData: preserveA }),
+				compaction("cb1", "u1", summaries.cb1, { preserveData: { stale: true } }),
+				{ type: "message", id: "a1", parentId: "cb1", timestamp: ts(3), message: assistant("hello") },
+				compaction("cb2", "a1", summaries.cb2),
+			]),
+		);
+
+		const compactions = (await loadEntriesFromFile(file)).filter(e => e.type === "compaction");
+		expect(
+			compactions.map(c => [c.id, c.summary === summaries[c.id as keyof typeof summaries], c.preserveData]),
+		).toEqual([
+			["ca", true, preserveA],
+			["cb1", true, { stale: true }],
+			["cb2", true, undefined],
+		]);
+	});
+
+	it("uses developer prefix text when a fork has no early user message", async () => {
+		const storage = new MemorySessionStorage();
+		storage.writeTextSync(
+			"/sessions/project/fork.jsonl",
+			jsonl([
+				{ type: "session", version: 3, id: "fork", timestamp: ts(0), cwd: "/work" },
+				{
+					type: "message",
+					id: "d1",
+					parentId: null,
+					timestamp: ts(1),
+					message: { role: "developer", content: "Plan fork context", timestamp: 1 },
+				},
+			]),
+		);
+		const sessions = await listSessions("/sessions/project", storage);
+		expect(sessions.map(s => s.firstMessage)).toEqual(["Plan fork context"]);
+	});
+});
 
 class GatedHistoryStorage extends FileSessionStorage {
 	gate: { entered: () => void; released: Promise<void> } | undefined;
@@ -72,138 +242,12 @@ function makeAssistantMessage(text: string) {
 	};
 }
 
-describe("large session memory guards", () => {
+describe("cold session history", () => {
 	const tempDirs: string[] = [];
 
 	afterEach(async () => {
 		await Promise.all(tempDirs.map(dir => fsp.rm(dir, { recursive: true, force: true })));
 		tempDirs.length = 0;
-	});
-
-	it("does not rewrite an already-current session during sync flush", () => {
-		const storage = new CountingMemorySessionStorage();
-		const session = SessionManager.create("/work", "/sessions", storage);
-		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage("hi"));
-
-		storage.writeTextSyncCalls = 0;
-		session.flushSync();
-
-		expect(storage.writeTextSyncCalls).toBe(0);
-	});
-
-	it("elides superseded compactions only in the forward transcript", async () => {
-		const storage = new CountingMemorySessionStorage();
-		const session = SessionManager.create("/work", "/sessions", storage);
-		const firstKeptEntryId = session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage("hi"));
-
-		const firstSummary = `first-${"x".repeat(4096)}`;
-		const secondSummary = `second-${"y".repeat(4096)}`;
-		const archivedFrame = btoa("archived frame");
-		const replacementHistory = [
-			{ type: "message", role: "user", content: [{ type: "input_text", text: "Preserved user" }] },
-		];
-		const firstPreserve = {
-			openaiRemoteCompaction: { provider: "openai", replacementHistory },
-			[snapcompact.PRESERVE_KEY]: {
-				frames: [{ data: archivedFrame, mimeType: "image/png", cols: 10, rows: 10, chars: 14 }],
-				totalChars: 14,
-				truncatedChars: 0,
-				textHead: "archived",
-				textTail: "frame",
-			},
-		};
-		const firstCompactionId = session.appendCompaction(firstSummary, undefined, firstKeptEntryId, 1000, {
-			preserveData: firstPreserve,
-		});
-		const rewindId = session.appendMessage({ role: "user", content: "between compactions", timestamp: 3 });
-		session.appendCompaction(secondSummary, undefined, rewindId, 2000);
-		await session.flush();
-
-		const firstCompaction = session.getEntry(firstCompactionId);
-		if (firstCompaction?.type !== "compaction") throw new Error("Expected first compaction");
-		expect(firstCompaction.summary).toBe(firstSummary);
-		expect(firstCompaction.preserveData).toEqual(firstPreserve);
-
-		const transcriptCompactions = session
-			.buildSessionContext({ transcript: true })
-			.messages.filter(message => message.role === "compactionSummary");
-		const supersededDisplay = transcriptCompactions[0];
-		if (supersededDisplay?.role !== "compactionSummary") throw new Error("Expected superseded transcript compaction");
-		expect(supersededDisplay.summary).toContain("Superseded compaction");
-		expect((supersededDisplay.blocks ?? []).some(block => block.type === "image")).toBeFalse();
-
-		session.branch(rewindId);
-		const rewoundSummary = session.buildSessionContext().messages[0];
-		if (rewoundSummary?.role !== "compactionSummary") throw new Error("Expected rewound compaction summary");
-		expect(rewoundSummary.summary).toBe(firstSummary);
-		expect(rewoundSummary.providerPayload).toEqual({
-			type: "openaiResponsesHistory",
-			provider: "openai",
-			items: replacementHistory,
-		});
-		expect(rewoundSummary.blocks?.find(block => block.type === "image")).toMatchObject({ data: archivedFrame });
-
-		const sessionFile = session.getSessionFile();
-		if (!sessionFile) throw new Error("Expected session file");
-		const persisted = await storage.readText(sessionFile);
-		expect(persisted).toContain(firstSummary);
-		expect(persisted).toContain(archivedFrame);
-		expect(persisted).toContain(secondSummary);
-	});
-
-	it("streams large session files without discarding historical compactions", async () => {
-		const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-large-session-"));
-		tempDirs.push(tempDir);
-		const sessionFile = path.join(tempDir, "large.jsonl");
-		const oldSummary = `old-${"x".repeat(5 * 1024 * 1024)}`;
-		const latestSummary = `latest-${"y".repeat(5 * 1024 * 1024)}`;
-		const lines = [
-			{ type: "session", version: 3, id: "sess", timestamp: "2026-01-01T00:00:00.000Z", cwd: tempDir },
-			{
-				type: "message",
-				id: "u1",
-				parentId: null,
-				timestamp: "2026-01-01T00:00:01.000Z",
-				message: { role: "user", content: "hi", timestamp: 1 },
-			},
-			{
-				type: "compaction",
-				id: "c1",
-				parentId: "u1",
-				timestamp: "2026-01-01T00:00:02.000Z",
-				summary: oldSummary,
-				firstKeptEntryId: "u1",
-				tokensBefore: 1000,
-				preserveData: { stale: true },
-			},
-			{
-				type: "message",
-				id: "a1",
-				parentId: "c1",
-				timestamp: "2026-01-01T00:00:03.000Z",
-				message: makeAssistantMessage("hello"),
-			},
-			{
-				type: "compaction",
-				id: "c2",
-				parentId: "a1",
-				timestamp: "2026-01-01T00:00:04.000Z",
-				summary: latestSummary,
-				firstKeptEntryId: "a1",
-				tokensBefore: 1000,
-			},
-		].map(entry => `${JSON.stringify(entry)}\n`);
-		await fsp.writeFile(sessionFile, lines.join(""));
-
-		const entries = await loadEntriesFromFile(sessionFile);
-		const compactions = entries.filter(entry => entry.type === "compaction");
-
-		expect(compactions).toHaveLength(2);
-		expect(compactions[0]?.summary).toBe(oldSummary);
-		expect(compactions[0]?.preserveData).toEqual({ stale: true });
-		expect(compactions[1]?.summary).toBe(latestSummary);
 	});
 
 	it("bounds compacted resume while preserving cold state and explicit hydration", async () => {
@@ -1049,36 +1093,6 @@ describe("large session memory guards", () => {
 		expect(session.hasServiceTierHistory()).toBeTrue();
 	});
 
-	it("preserves sibling-branch compactions when a newer compaction lands on another branch", async () => {
-		const storage = new CountingMemorySessionStorage();
-		const session = SessionManager.create("/work", "/sessions", storage);
-		const rootId = session.appendMessage({ role: "user", content: "shared root", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage("root reply"));
-
-		const branchACompactionSummary = `branch-a-${"x".repeat(1024)}`;
-		const branchAPreserve = { openaiRemoteCompaction: { provider: "anthropic", replacementHistory: [] } };
-		session.appendCompaction(branchACompactionSummary, undefined, rootId, 1000, {
-			preserveData: branchAPreserve,
-		});
-		const branchACompactionId = session.getLeafId();
-		if (!branchACompactionId) throw new Error("Expected branch A compaction id");
-
-		session.branch(rootId);
-		session.appendMessage(makeAssistantMessage("branch B reply"));
-		const branchBCompactionSummary = `branch-b-${"y".repeat(1024)}`;
-		session.appendCompaction(branchBCompactionSummary, undefined, rootId, 1000);
-
-		const branchACompaction = session.getEntry(branchACompactionId);
-		if (branchACompaction?.type !== "compaction") throw new Error("Expected sibling compaction entry");
-		expect(branchACompaction.summary).toBe(branchACompactionSummary);
-		expect(branchACompaction.preserveData).toEqual(branchAPreserve);
-
-		const branchBCompactions = session
-			.getEntries()
-			.filter(entry => entry.type === "compaction" && entry.summary === branchBCompactionSummary);
-		expect(branchBCompactions).toHaveLength(1);
-	});
-
 	it("preserves loaded compactions on every branch", async () => {
 		const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-branch-load-"));
 		tempDirs.push(tempDir);
@@ -1249,26 +1263,4 @@ describe("large session memory guards", () => {
 			await Promise.all([imagePath, `${imagePath}.png`].map(file => fsp.rm(file, { force: true })));
 		}
 	}, 30_000);
-
-	it("uses developer prefix text when a fork has no early user message", async () => {
-		const storage = new MemorySessionStorage();
-		const sessionDir = "/sessions/project";
-		const sessionFile = `${sessionDir}/fork.jsonl`;
-		const lines = [
-			{ type: "session", version: 3, id: "fork", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/work" },
-			{
-				type: "message",
-				id: "d1",
-				parentId: null,
-				timestamp: "2026-01-01T00:00:01.000Z",
-				message: { role: "developer", content: "Plan fork context", timestamp: 1 },
-			},
-		].map(entry => `${JSON.stringify(entry)}\n`);
-		storage.writeTextSync(sessionFile, lines.join(""));
-
-		const sessions = await listSessions(sessionDir, storage);
-
-		expect(sessions).toHaveLength(1);
-		expect(sessions[0]?.firstMessage).toBe("Plan fork context");
-	});
 });

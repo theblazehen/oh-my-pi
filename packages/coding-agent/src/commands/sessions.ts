@@ -1,10 +1,41 @@
 import * as path from "node:path";
-import { directoryExists, filterChildShellEnv, getAgentDir, normalizePathForComparison } from "@oh-my-pi/pi-utils";
+import { directoryExists, filterChildShellEnv, getAgentDir } from "@oh-my-pi/pi-utils";
 import { CliUsageError, Command } from "@oh-my-pi/pi-utils/cli";
-import { selectSession } from "../session/session-picker";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { selectSession } from "../cli/session-picker";
+import { KeybindingsManager } from "../config/keybindings/keybindings";
+import { HistoryStorage } from "../session/history-storage";
+import { readFamilyTree, type SessionInfo } from "../session/session-listing";
 import { SessionManager } from "../session/session-manager";
+import { loadPinnedSessionIds, setSessionPinned } from "../session/session-pins";
+import { FileSessionStorage } from "../session/session-storage";
 import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
+import { ensureTheme } from "../ui/theme/service";
+
+/** Open the native session picker with the same capabilities as `omp --resume`, across every project. */
+function pickSession(allSessions: SessionInfo[]): Promise<SessionInfo | null> {
+	const storage = new FileSessionStorage();
+	// The picker runs before any agent loads the user's keymap, and its pin keys are remappable.
+	KeybindingsManager.create();
+	return selectSession(
+		allSessions,
+		{ title: "Sessions", scopeLabel: false, showCwd: true, allowGlobalScope: false },
+		{
+			loadPinnedIds: loadPinnedSessionIds,
+			loadHistoryMatcher: () => {
+				const history = HistoryStorage.open();
+				return (query, sessionIds) => history.matchingSessionExcerpts(query, 200, sessionIds);
+			},
+			deleteSession: async session => {
+				await storage.deleteSessionWithArtifacts(session.path);
+				return true;
+			},
+			renameSession: (session, title) =>
+				SessionManager.renameSessionTitle(session.path, title, { cwd: session.cwd }),
+			setSessionPinned: (session, pinned) => setSessionPinned(session.id, pinned),
+			loadFamilyTree: paths => readFamilyTree(paths, storage),
+		},
+	);
+}
 
 /** Browse before launching an agent, so its project is known before initialization. */
 export default class Sessions extends Command {
@@ -27,17 +58,8 @@ export default class Sessions extends Command {
 			process.stdout.write("No sessions found\n");
 			return;
 		}
-		const launchCwd = normalizePathForComparison(sourceCwd);
-		const folderSessions = allSessions.filter(
-			session => session.cwd && normalizePathForComparison(session.cwd) === launchCwd,
-		);
-		await initTheme();
-		const selected = await selectSession(folderSessions, {
-			allSessions,
-			initialScope: "all",
-			title: "Sessions",
-			preview: true,
-		});
+		ensureTheme();
+		const selected = await pickSession(allSessions);
 		// selectSession stops the TUI and restores the terminal before resolving.
 		if (!selected) process.exit(0);
 		if (!selected.cwd || !(await directoryExists(selected.cwd))) {
@@ -47,9 +69,12 @@ export default class Sessions extends Command {
 		}
 
 		// Reuse the CLI's compiled/source-host resolver, but anchor its relative
-		// source entry before switching the child's cwd to the selected project.
+		// source entry (`[bun, entry, "launch"]`) before switching the child's cwd
+		// to the selected project. Compiled launches carry no entry to anchor.
 		const invocation = resolveWorkerSpawnCmd("launch");
-		if (invocation.cwd) invocation.cmd[1] = path.resolve(invocation.cwd, invocation.cmd[1]!);
+		if (invocation.cwd && invocation.cmd.length > 2) {
+			invocation.cmd[1] = path.resolve(invocation.cwd, invocation.cmd[1]!);
+		}
 		// Drop source-project dotenv values, but retain the browser's explicitly
 		// selected agent storage even when its override was a relative path.
 		const childEnv = filterChildShellEnv(workerEnvFromParent(), sourceCwd);

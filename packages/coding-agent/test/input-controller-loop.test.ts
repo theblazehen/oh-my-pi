@@ -1,271 +1,149 @@
-import { describe, expect, it, type Mock, vi } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-type Spy = Mock<(...args: unknown[]) => unknown>;
+import { createInputContext, submitDraft } from "./helpers/tcodingagen16";
+
+const ORIGINAL = "original loop prompt";
 
 function createLoopContext(options: {
-	isStreaming: boolean;
-	isCompacting?: boolean;
-	extensionCommandNames?: string[];
-	onInputCallback?: (...args: never[]) => void;
+	streaming?: boolean;
+	compacting?: boolean;
+	onInput?: boolean;
+	extCommand?: string;
 }) {
-	const extensionCommandNames = options.extensionCommandNames ?? [];
-	const extensionRunner =
-		extensionCommandNames.length > 0
-			? {
-					hasHandlers: () => false,
-					getCommand: (name: string) => (extensionCommandNames.includes(name) ? {} : undefined),
-				}
-			: undefined;
-	let loopPrompt: string | undefined = "original loop prompt";
-	const finishLoopCommandSubmission = vi.fn((prompt: string, error?: unknown) => {
-		if (error === undefined) loopPrompt = prompt;
-	});
-	const prompt = vi.fn(async () => true);
-	const pauseLoop = vi.fn(() => {
-		loopPrompt = undefined;
-	});
-	const editor = {
-		pendingImages: [],
-		pendingImageLinks: [],
-		imageLinks: undefined,
-		addToHistory: vi.fn(),
-		setText: vi.fn(),
-		getText: () => "",
-		getExpandedText: () => "",
-		clearDraft: vi.fn(),
-		setCollapsedText: vi.fn(),
-	} as unknown as InteractiveModeContext["editor"];
-	const ctx = {
-		editor,
-		ui: { requestRender: vi.fn() },
+	const extensionRunner = options.extCommand
+		? { hasHandlers: () => false, getCommand: (name: string) => (name === options.extCommand ? {} : undefined) }
+		: undefined;
+	const t = createInputContext({
+		ctx: {
+			loopModeEnabled: true,
+			loopPrompt: ORIGINAL as string | undefined,
+			handleBashCommand: vi.fn(),
+			queueCompactionMessage: vi.fn(),
+			onInputCallback: options.onInput ? vi.fn() : undefined,
+			// Mirror handleLoopCommand: the command owns the prompt and hands it back to the dispatcher.
+			handleLoopCommand: vi.fn(async (args: string) => args.replace(/^(?:\/loop )?\d+ /, "")),
+		},
 		session: {
-			isStreaming: options.isStreaming,
-			isCompacting: options.isCompacting ?? false,
-			isBashRunning: false,
-			isEvalRunning: false,
-			queuedMessageCount: 0,
+			isStreaming: options.streaming ?? false,
+			isCompacting: options.compacting ?? false,
 			extensionRunner,
-			customCommands: [],
-			promptTemplates: [],
-			prompt,
+			prompt: vi.fn(async () => true),
 		},
-		sessionManager: { putBlob: vi.fn() },
-		loopModeEnabled: true,
-		get loopPrompt() {
-			return loopPrompt;
-		},
-		set loopPrompt(value: string | undefined) {
-			loopPrompt = value;
-		},
-		finishLoopCommandSubmission,
-		pauseLoop,
-		flushPendingBashComponents: vi.fn(),
-		startPendingSubmission: vi.fn((input: { text: string }) => ({ ...input, cancelled: false, started: false })),
-		withLocalSubmission: async (_text: string, fn: () => unknown) => fn(),
-		updatePendingMessagesDisplay: vi.fn(),
-		updateEditorBorderColor: vi.fn(),
-		showError: vi.fn(),
-		handleBashCommand: vi.fn(),
-		queueCompactionMessage: vi.fn(),
-		onInputCallback: options.onInputCallback,
-		skillCommands: new Map(),
-		fileSlashCommands: new Set<string>(),
-		isBashMode: false,
-		isPythonMode: false,
-		focusedAgentId: undefined,
-		compactionQueuedMessages: [],
-		locallySubmittedUserSignatures: new Set<string>(),
-	} as unknown as InteractiveModeContext;
-	return {
-		ctx,
-		editor,
-		finishLoopCommandSubmission,
-		pauseLoop,
-		prompt,
-		getLoopPrompt: () => loopPrompt,
-		queueCompactionMessage: ctx.queueCompactionMessage as Spy,
-		handleBashCommand: ctx.handleBashCommand as Spy,
-		showError: ctx.showError as Spy,
-	};
+	});
+	// Mirror InteractiveMode: a settled `/loop` submission commits its prompt; a failed one rolls back.
+	const finishLoopCommandSubmission = vi.fn((prompt: string, error?: unknown) => {
+		if (error === undefined) t.ctx.loopPrompt = prompt;
+	});
+	const pauseLoop = vi.fn();
+	Object.assign(t.ctx, { finishLoopCommandSubmission, pauseLoop });
+	const controller = new InputController(t.ctx);
+	controller.setupEditorSubmitHandler();
+	return { ...t, controller, finishLoopCommandSubmission, pauseLoop };
 }
 
 describe("loop mode interjections", () => {
-	it("keeps the original loop prompt when steering mid-turn", async () => {
-		const { ctx, finishLoopCommandSubmission, prompt, getLoopPrompt } = createLoopContext({ isStreaming: true });
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await ctx.editor.onSubmit?.("one-off correction");
-
-		// One-off steer reaches the session but must not replace the loop body.
-		expect(prompt).toHaveBeenCalledTimes(1);
-		expect(finishLoopCommandSubmission).not.toHaveBeenCalled();
-		expect(getLoopPrompt()).toBe("original loop prompt");
+	it("never captures typed input as the loop prompt", async () => {
+		const t = createLoopContext({ onInput: true });
+		t.ctx.loopModePaused = true;
+		submitDraft(t.editor, "resume with this");
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.ctx.loopPrompt).toBe(ORIGINAL);
+		expect(t.finishLoopCommandSubmission).not.toHaveBeenCalled();
+		expect(t.ctx.onInputCallback).toHaveBeenCalledTimes(1);
 	});
 
-	it("keeps idle submissions distinct from the recurring prompt", async () => {
-		const onInputCallback = vi.fn();
-		const { ctx, finishLoopCommandSubmission } = createLoopContext({ isStreaming: false, onInputCallback });
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
+	// `outcome`: what AgentSession.prompt reports — a started turn, local consumption (void custom command), or rejection.
+	// `settled`: the `/loop` prompt and whether its submission failed; omitted for one-off input the loop never sees.
+	it.each([
+		[
+			"keeps the original prompt when steering mid-turn",
+			{ streaming: true },
+			"one-off correction",
+			"ok",
+			ORIGINAL,
+			undefined,
+		],
+		[
+			"keeps the original prompt for idle one-off input",
+			{ onInput: true },
+			"one-off correction",
+			"ok",
+			ORIGINAL,
+			undefined,
+		],
+		["keeps the original prompt when a one-off is consumed locally", {}, "/void-cmd", "local", ORIGINAL, undefined],
+		["keeps the original prompt when a one-off is rejected", {}, "direct body", "reject", ORIGINAL, undefined],
+		[
+			"records an inline /loop prompt while streaming",
+			{ streaming: true },
+			"/loop 3 inline loop body",
+			"ok",
+			"inline loop body",
+			["inline loop body", false],
+		],
+		[
+			"records an inline /loop prompt queued during compaction",
+			{ compacting: true },
+			"/loop 3 compact loop body",
+			"ok",
+			"compact loop body",
+			["compact loop body", false],
+		],
+		[
+			"submits explicit loop shell syntax as model text",
+			{},
+			"/loop 3 !echo hi",
+			"ok",
+			"!echo hi",
+			["!echo hi", false],
+		],
+		[
+			"retains explicit loop text queued during compaction",
+			{ compacting: true, extCommand: "ext-cmd" },
+			"/loop 3 /ext-cmd args",
+			"ok",
+			"/ext-cmd args",
+			["/ext-cmd args", false],
+		],
+		[
+			"rolls back a streamed body consumed locally",
+			{ streaming: true },
+			"/loop 3 /void-cmd",
+			"local",
+			ORIGINAL,
+			["/void-cmd", true],
+		],
+		[
+			"rolls back a streamed inline body that is rejected",
+			{ streaming: true },
+			"/loop 3 new body",
+			"reject",
+			ORIGINAL,
+			["new body", true],
+		],
+	] as const)("%s", async (_name, options, input, outcome, loopPrompt, settled) => {
+		const t = createLoopContext(options);
+		if (outcome === "local") t.session.prompt.mockResolvedValueOnce(false);
+		if (outcome === "reject") t.session.prompt.mockRejectedValueOnce(new Error("attachment too large"));
+		submitDraft(t.editor, input);
+		await t.controller.waitForSubmissionDispatches();
 
-		await ctx.editor.onSubmit?.("new loop body");
-
-		expect(finishLoopCommandSubmission).not.toHaveBeenCalled();
-		expect(onInputCallback).toHaveBeenCalledTimes(1);
-	});
-
-	it("records an inline /loop prompt even while streaming", async () => {
-		const { ctx, finishLoopCommandSubmission, prompt, getLoopPrompt } = createLoopContext({ isStreaming: true });
-		// Mirror the command-owned prompt returned by handleLoopCommand:
-		// back to the dispatcher for normal submission.
-		(ctx as unknown as Record<string, unknown>).handleLoopCommand = vi.fn(async () => "inline loop body");
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await ctx.editor.onSubmit?.("/loop 3 inline loop body");
-
-		expect(finishLoopCommandSubmission).toHaveBeenCalledWith("inline loop body", undefined);
-		expect(getLoopPrompt()).toBe("inline loop body");
-		expect(prompt).toHaveBeenCalledTimes(1);
-	});
-
-	it("records an inline /loop prompt queued during compaction", async () => {
-		const { ctx, finishLoopCommandSubmission, getLoopPrompt, queueCompactionMessage } = createLoopContext({
-			isStreaming: false,
-			isCompacting: true,
-		});
-		// Mirror the command-owned prompt returned by handleLoopCommand:
-		// back to the dispatcher for normal submission.
-		(ctx as unknown as Record<string, unknown>).handleLoopCommand = vi.fn(async () => "compact loop body");
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await ctx.editor.onSubmit?.("/loop 3 compact loop body");
-
-		expect(finishLoopCommandSubmission).toHaveBeenCalledWith("compact loop body");
-		expect(getLoopPrompt()).toBe("compact loop body");
-		expect(queueCompactionMessage).toHaveBeenCalledTimes(1);
-	});
-
-	it("submits explicit loop shell syntax as model text", async () => {
-		const { ctx, finishLoopCommandSubmission, getLoopPrompt, handleBashCommand } = createLoopContext({
-			isStreaming: false,
-		});
-		// Mirror the command-owned body returned by handleLoopCommand:
-		// back to the dispatcher as literal model text.
-		(ctx as unknown as Record<string, unknown>).handleLoopCommand = vi.fn(async () => "!echo hi");
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await ctx.editor.onSubmit?.("/loop 3 !echo hi");
-
-		expect(handleBashCommand).not.toHaveBeenCalled();
-		expect(finishLoopCommandSubmission).toHaveBeenCalledWith("!echo hi", undefined);
-		expect(getLoopPrompt()).toBe("!echo hi");
-	});
-
-	it("retains explicit loop text queued during compaction", async () => {
-		const { ctx, finishLoopCommandSubmission, getLoopPrompt, queueCompactionMessage } = createLoopContext({
-			isStreaming: false,
-			isCompacting: true,
-			extensionCommandNames: ["ext-cmd"],
-		});
-		// Mirror the command-owned body returned by handleLoopCommand:
-		// back to the dispatcher, where it queues for compaction.
-		(ctx as unknown as Record<string, unknown>).handleLoopCommand = vi.fn(async () => "/ext-cmd args");
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await ctx.editor.onSubmit?.("/loop 3 /ext-cmd args");
-
-		expect(queueCompactionMessage).toHaveBeenCalledTimes(1);
-		expect(finishLoopCommandSubmission).toHaveBeenCalledWith("/ext-cmd args");
-		expect(getLoopPrompt()).toBe("/ext-cmd args");
-	});
-
-	it("leaves the loop untouched when a streamed body is consumed locally", async () => {
-		const { ctx, finishLoopCommandSubmission, pauseLoop, prompt, getLoopPrompt } = createLoopContext({
-			isStreaming: true,
-		});
-		// Mirror the command-owned body returned by handleLoopCommand:
-		// back to the dispatcher for normal submission.
-		(ctx as unknown as Record<string, unknown>).handleLoopCommand = vi.fn(async () => "/void-cmd");
-		// Mirror AgentSession.prompt reporting local consumption (void custom
-		// command) instead of a started turn.
-		prompt.mockResolvedValueOnce(false);
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await ctx.editor.onSubmit?.("/loop 3 /void-cmd");
-
-		expect(prompt).toHaveBeenCalledTimes(1);
-		expect(finishLoopCommandSubmission).toHaveBeenCalledWith("/void-cmd", expect.any(Error));
-		expect(pauseLoop).not.toHaveBeenCalled();
-		expect(getLoopPrompt()).toBe("original loop prompt");
-	});
-
-	it("preserves the loop when a one-off submission is consumed locally", async () => {
-		const { ctx, finishLoopCommandSubmission, pauseLoop, prompt, getLoopPrompt } = createLoopContext({
-			isStreaming: false,
-		});
-		prompt.mockResolvedValueOnce(false);
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await ctx.editor.onSubmit?.("/void-cmd");
-
-		expect(prompt).toHaveBeenCalledTimes(1);
-		expect(finishLoopCommandSubmission).not.toHaveBeenCalled();
-		expect(pauseLoop).not.toHaveBeenCalled();
-		expect(getLoopPrompt()).toBe("original loop prompt");
-	});
-
-	it("preserves the loop after a successful one-off submission", async () => {
-		const { ctx, finishLoopCommandSubmission, getLoopPrompt } = createLoopContext({ isStreaming: false });
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await ctx.editor.onSubmit?.("direct body");
-
-		expect(finishLoopCommandSubmission).not.toHaveBeenCalled();
-		expect(getLoopPrompt()).toBe("original loop prompt");
-	});
-
-	it("keeps the prior body when a streamed inline body is rejected", async () => {
-		const { ctx, finishLoopCommandSubmission, pauseLoop, prompt, getLoopPrompt, showError } = createLoopContext({
-			isStreaming: true,
-		});
-		// Mirror the command-owned body returned by handleLoopCommand:
-		// back to the dispatcher for normal submission.
-		(ctx as unknown as Record<string, unknown>).handleLoopCommand = vi.fn(async () => "new body");
-		// Mirror attachment normalization failing inside prompt dispatch.
-		prompt.mockRejectedValueOnce(new Error("attachment too large"));
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await ctx.editor.onSubmit?.("/loop 3 new body");
-
-		expect(finishLoopCommandSubmission).toHaveBeenCalledWith("new body", expect.any(Error));
-		expect(pauseLoop).not.toHaveBeenCalled();
-		expect(getLoopPrompt()).toBe("original loop prompt");
-		expect(showError).toHaveBeenCalledWith("attachment too large");
-	});
-
-	it("preserves the loop when a one-off submission is rejected", async () => {
-		const { ctx, finishLoopCommandSubmission, pauseLoop, prompt, getLoopPrompt, showError } = createLoopContext({
-			isStreaming: false,
-		});
-		prompt.mockRejectedValueOnce(new Error("attachment too large"));
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await ctx.editor.onSubmit?.("direct body");
-
-		expect(finishLoopCommandSubmission).not.toHaveBeenCalled();
-		expect(pauseLoop).not.toHaveBeenCalled();
-		expect(getLoopPrompt()).toBe("original loop prompt");
-		expect(showError).toHaveBeenCalledWith("attachment too large");
+		expect(t.ctx.loopPrompt).toBe(loopPrompt);
+		if (settled) {
+			const [prompt, failed] = settled;
+			expect(t.finishLoopCommandSubmission).toHaveBeenCalledTimes(1);
+			expect(t.finishLoopCommandSubmission.mock.calls[0]?.[0]).toBe(prompt);
+			if (failed) expect(t.finishLoopCommandSubmission.mock.calls[0]?.[1]).toBeDefined();
+			else expect(t.finishLoopCommandSubmission.mock.calls[0]?.[1]).toBeUndefined();
+		} else {
+			expect(t.finishLoopCommandSubmission).not.toHaveBeenCalled();
+		}
+		// Only Esc or a failed loop iteration pauses the loop; dispatch outcomes never do.
+		expect(t.pauseLoop).not.toHaveBeenCalled();
+		if (outcome === "reject") expect(t.ctx.showError).toHaveBeenCalledWith("attachment too large");
+		if ("compacting" in options) expect(t.ctx.queueCompactionMessage).toHaveBeenCalledTimes(1);
+		else expect(t.ctx.handleBashCommand).not.toHaveBeenCalled();
+		if ("onInput" in options) expect(t.ctx.onInputCallback).toHaveBeenCalledTimes(1);
+		else if (!("compacting" in options)) expect(t.session.prompt).toHaveBeenCalledTimes(1);
 	});
 });
