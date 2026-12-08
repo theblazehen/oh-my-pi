@@ -139,6 +139,7 @@ function createContext(
 		cwd,
 		sessionManager: {
 			getBranch: () => options.branch ?? [],
+			getBranchAsync: async () => options.branch ?? [],
 			getCwd: () => cwd,
 			getSessionId: () => "session-1",
 			getArtifactsDir: () => null,

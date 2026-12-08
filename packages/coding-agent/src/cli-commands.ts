@@ -341,7 +341,11 @@ export const commands: CommandEntry[] = [
 		aliases: ["q", "web-search"],
 		help: commandHelp.searchHelp,
 	},
-	{ name: "sessions", load: () => import("./commands/sessions").then(m => m.default) },
+	{
+		name: "sessions",
+		load: () => import("./commands/sessions").then(m => m.default),
+		help: commandHelp.sessionsHelp,
+	},
 ];
 
 const SUBCOMMAND_NAMES = new Set<string>();

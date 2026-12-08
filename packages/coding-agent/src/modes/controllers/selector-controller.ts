@@ -1508,14 +1508,18 @@ export class SelectorController {
 	/** The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…). */
 	async showUserMessageSelector(startAt?: string): Promise<void> {
 		const sessionManager = this.ctx.sessionManager;
-		// Full history, not the resident window: older turns stay rewind targets.
-		const entries = (await sessionManager.getBranchAsync()).filter(isTranscriptEntry);
+		// Full history, not the resident window: older turns stay rewind targets. A fully resident session
+		// reads synchronously, so a short history's picker opens before the next frame.
+		const cold = sessionManager.hasColdHistory();
+		const entries = (cold ? await sessionManager.getBranchAsync() : sessionManager.getBranch()).filter(
+			isTranscriptEntry,
+		);
 		if (!hasRewindPoint(entries)) {
 			this.ctx.showStatus("No messages to branch from");
 			return;
 		}
-		const forest = await sessionManager.getFullTree();
-		const allEntries = await sessionManager.getAllEntries();
+		const forest = cold ? await sessionManager.getFullTree() : sessionManager.getTree();
+		const allEntries = cold ? await sessionManager.getAllEntries() : sessionManager.getEntries();
 		const parentById = new Map(allEntries.map(entry => [entry.id, entry.parentId]));
 		const settledJobs = jobResults(allEntries);
 		// The map of branches, only where Tern draws it: the session's own at once, then the sessions forked from

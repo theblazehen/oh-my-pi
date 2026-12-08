@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { directoryExists, filterChildShellEnv, getAgentDir } from "@oh-my-pi/pi-utils";
 import { CliUsageError, Command } from "@oh-my-pi/pi-utils/cli";
+import { sessionsHelp as commandHelp } from "../cli/command-help";
 import { selectSession } from "../cli/session-picker";
 import { KeybindingsManager } from "../config/keybindings/keybindings";
 import { HistoryStorage } from "../session/history-storage";
@@ -39,7 +40,7 @@ function pickSession(allSessions: SessionInfo[]): Promise<SessionInfo | null> {
 
 /** Browse before launching an agent, so its project is known before initialization. */
 export default class Sessions extends Command {
-	static description = "Browse sessions across projects and resume in their original directory";
+	static description = commandHelp.description;
 	static examples = ["omp sessions"];
 
 	async run(): Promise<void> {

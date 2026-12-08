@@ -877,7 +877,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		await this.#restoreRetainedTurnCursor();
 		// Cheap gate first: most agent_end events are not retain turns, so skip text extraction.
 		// Retention covers the complete journal, including history kept cold outside memory.
-		const entries = await loadTranscriptEntries(this.session.sessionManager);
+		const entries = await withLoopPhase("mnemopi.retain", () => loadTranscriptEntries(this.session.sessionManager));
 		const userTurns = withLoopPhase("mnemopi.retain", () => countUserTurns(entries));
 		if (userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return;
 		const messages = withLoopPhase("mnemopi.retain", () => {
@@ -894,7 +894,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	async forceRetainCurrentSession(options: { extract?: boolean } = {}): Promise<void> {
 		if (this.aliasOf) return;
 		await this.#restoreRetainedTurnCursor();
-		const entries = await loadTranscriptEntries(this.session.sessionManager);
+		const entries = await withLoopPhase("mnemopi.retain", () => loadTranscriptEntries(this.session.sessionManager));
 		const flat = withLoopPhase("mnemopi.retain", () => extractMessages(entries));
 		const userTurns = flat.filter(message => message.role === "user").length;
 		const messages = withLoopPhase("mnemopi.retain", () => sliceUnretainedMessages(flat, this.lastRetainedTurn));

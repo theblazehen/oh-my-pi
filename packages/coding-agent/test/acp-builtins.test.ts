@@ -37,6 +37,7 @@ function createRuntime() {
 		getSessionId: () => "fake-session-id",
 		getSessionFile: () => fakeSessionManager._sessionFile,
 		getBranch: () => [],
+		getTodoPhasesSeed: () => undefined,
 		appendCustomEntry(customType: string, data?: unknown) {
 			fakeSessionManager._customEntries.push({ customType, data });
 			return "fake-entry-id";

@@ -41,7 +41,8 @@ it("pauses an armed loop after a terminal provider error instead of duplicating 
 		await Promise.resolve();
 		expect(submitted).toHaveLength(0);
 		expect(mode.loopModePaused).toBe(true);
-		expect(mode.loopPrompt).toBeUndefined();
+		// A paused loop keeps its command-owned prompt for `/loop resume`.
+		expect(mode.loopPrompt).toBe("@task.md");
 		const mentions = session.sessionManager
 			.getBranch()
 			.filter(entry => entry.type === "message" && entry.message.role === "fileMention");

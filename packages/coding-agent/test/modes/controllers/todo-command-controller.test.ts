@@ -18,7 +18,12 @@ function setup(phases: TodoPhase[] = []) {
 	const ctx = {
 		agent: { appendMessage: vi.fn() },
 		session: { getTodoPhases: () => phases, commitTodoPhases: vi.fn() },
-		sessionManager: { appendMessage: vi.fn(), getBranch: () => [], getCwd: () => dir.path() },
+		sessionManager: {
+			appendMessage: vi.fn(),
+			getBranch: () => [],
+			getTodoPhasesSeed: () => undefined,
+			getCwd: () => dir.path(),
+		},
 		setTodos: vi.fn(),
 		showError: vi.fn(),
 		showStatus: vi.fn(),

@@ -3906,8 +3906,10 @@ async function executeToolCalls(
 					const appToolContext = getToolContext?.(loopToolCallContext);
 					// Reuse complete host contexts; otherwise attach the loop-owned
 					// `toolCall` through a per-call facade that keeps inherited methods
-					// and getters on their original branded instance.
-					const toolContext: AgentToolContext =
+					// and getters on their original branded instance. Without a host
+					// context the tool gets none, as upstream: a bare `{ toolCall }`
+					// would read as an explicit host context and fail approval closed.
+					const toolContext: AgentToolContext | undefined =
 						appToolContext?.toolCall === loopToolCallContext
 							? appToolContext
 							: appToolContext
@@ -3926,7 +3928,7 @@ async function executeToolCalls(
 										},
 										getPrototypeOf: () => Object.getPrototypeOf(appToolContext),
 									})
-								: ({ toolCall: loopToolCallContext } as AgentToolContext);
+								: undefined;
 					// The tool adopts its stream session's work through its own
 					// bookkeeping; whatever it left uncommitted is discarded below.
 					const streamSession = speculationCoordinator?.takeStreamSession(toolCall.id);

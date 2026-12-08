@@ -10,7 +10,7 @@ import type {
 	ExtensionHandler,
 	SessionStartEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
+import type { VcsGitRepo, VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -135,6 +135,12 @@ describe("autoresearch agent_end handler", () => {
 		process.env.OMP_AUTORESEARCH_DB_DIR = dbDir.path();
 		cwdDir = TempDir.createSync("pi-autoresearch-agent-end-cwd-");
 		mockAutoresearchBranch(cwdDir.path());
+		// agent_end finds the active session through the repository's branch label.
+		const root = cwdDir.path();
+		vi.spyOn(vcs, "repo").mockReturnValue({
+			root: () => root,
+			label: async () => "autoresearch/test",
+		} as unknown as VcsRepo);
 	});
 
 	afterEach(() => {

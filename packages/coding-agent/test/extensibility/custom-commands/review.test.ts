@@ -149,6 +149,7 @@ describe("ReviewCommand", () => {
 			sessionManager: {
 				getEntries: () => options.sessionEntries ?? [],
 				getBranch: () => options.branchEntries ?? options.sessionEntries ?? [],
+				getBranchAsync: async () => options.branchEntries ?? options.sessionEntries ?? [],
 				getCwd: () => options.cwd,
 			},
 			ui: {

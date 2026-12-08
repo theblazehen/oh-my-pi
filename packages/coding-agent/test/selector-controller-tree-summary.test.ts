@@ -69,10 +69,11 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 	let view: UiNode | undefined;
 	const ctx = {
 		sessionManager: {
-			getTree: () => [root],
+			getFullTree: async () => [root],
 			getLeafId: () => null,
-			getEntry: (id: string) => (id === root.entry.id ? root.entry : undefined),
+			getEntryAsync: async (id: string) => (id === root.entry.id ? root.entry : undefined),
 			getBranch: () => [],
+			getBranchAsync: async () => [],
 			appendLabelChange: vi.fn(),
 			getSessionName: () => undefined,
 		},

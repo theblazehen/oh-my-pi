@@ -141,15 +141,15 @@ describe("task per-item blocking split", () => {
 			taskResult(options.id ?? "?", options.agent.name),
 		);
 
-		// A running non-queued filler job exhausts maxRunningJobs, so the
-		// worker spawn's registration throws while the scout still runs inline.
-		const filler = Promise.withResolvers<string>();
+		// Queued task spawns wait for a free slot instead of failing at the cap, so
+		// make the worker spawn's registration itself throw while the scout runs inline.
 		const manager = createManager(1);
-		manager.register("bash", "filler", () => filler.promise, { id: "filler" });
+		vi.spyOn(manager, "register").mockImplementation(() => {
+			throw new Error("Async job manager is disposed");
+		});
 
 		const tool = await createTool(manager);
 		const result = await tool.execute("tc-mixed-schedfail", batchItems("ScoutThree", "WorkerThree"));
-		filler.resolve("done");
 
 		const text = taskText(result);
 		expect(text).toContain('id="ScoutThree"');
@@ -158,5 +158,29 @@ describe("task per-item blocking split", () => {
 		expect(result.details?.results.map(r => r.id)).toEqual(["ScoutThree"]);
 		expect(result.details?.async?.state).toBe("failed");
 		expect(manager.getJob("WorkerThree")).toBeUndefined();
+	});
+
+	it("queues a background spawn at the job cap and runs it once a slot frees", async () => {
+		mockDiscovery(agents);
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options =>
+			taskResult(options.id ?? "?", options.agent.name),
+		);
+
+		// A running non-queued filler job holds the only slot.
+		const filler = Promise.withResolvers<string>();
+		const manager = createManager(1);
+		manager.register("bash", "filler", () => filler.promise, { id: "filler" });
+
+		const tool = await createTool(manager);
+		const result = await tool.execute("tc-mixed-queued", batchItems("ScoutFour", "WorkerFour"));
+
+		expect(taskText(result)).not.toContain("Failed to schedule");
+		const worker = manager.getJob("WorkerFour");
+		expect(worker?.status).toBe("running");
+		expect(worker?.queued).toBe(true);
+
+		filler.resolve("done");
+		await worker?.promise;
+		expect(manager.getJob("WorkerFour")?.status).toBe("completed");
 	});
 });

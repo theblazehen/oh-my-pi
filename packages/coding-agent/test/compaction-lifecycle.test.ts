@@ -131,6 +131,7 @@ describe("compaction queued for the next yield", () => {
 			getSessionId: () => "s1",
 			getBranch: () => sessionManager.branch,
 			getEntries: () => [{ type: "message" }],
+			getAllEntries: async () => [{ type: "message" }],
 		};
 		const ctx = {
 			session,

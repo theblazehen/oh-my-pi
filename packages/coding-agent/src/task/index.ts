@@ -1337,13 +1337,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		let syncUsage: Usage | undefined;
 		let asyncUsage: Usage | undefined;
 		let syncProjectAgentsDir: string | null = null;
-		const buildAsyncDetails = (jobId = primaryJobId): TaskToolDetails => {
+		/**
+		 * The call's aggregate details. The call's own frames and result carry its inline
+		 * results only; job-driven updates (`withAsyncResults`) also fold in settled
+		 * background spawns, in spawn order, as they land.
+		 */
+		const buildAsyncDetails = (jobId = primaryJobId, withAsyncResults = false): TaskToolDetails => {
 			const progress = spawns.map(spawn => {
 				const wake = wakeRuns.get(spawn.agentId);
 				return wake ? { ...wake.progress, status: wake.state } : { ...spawn.progress };
 			});
-			// Settled background spawns join the inline results, in spawn order, as they land.
-			const results = [...syncResults, ...asyncResults].sort((a, b) => a.index - b.index);
+			const results = withAsyncResults
+				? [...syncResults, ...asyncResults].sort((a, b) => a.index - b.index)
+				: [...syncResults];
 			const outputPaths = results.flatMap(result => (result.outputPath ? [result.outputPath] : []));
 			const usageTotals = createUsageTotals();
 			let hasUsage = false;
@@ -1351,7 +1357,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				addUsageTotals(usageTotals, syncUsage);
 				hasUsage = true;
 			}
-			if (asyncUsage) {
+			if (withAsyncResults && asyncUsage) {
 				addUsageTotals(usageTotals, asyncUsage);
 				hasUsage = true;
 			}
@@ -1383,7 +1389,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					run: spawn.run,
 					progress: spawn.progress,
 					ircEnabled,
-					buildDetails: buildAsyncDetails,
+					buildDetails: () => buildAsyncDetails(primaryJobId, true),
 					onUpdate,
 					onResult: result => {
 						const orderedResult = { ...result, index: spawn.index };
@@ -1398,7 +1404,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				started.push({ agentId: spawn.agentId, jobId });
 				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
 					wakeRuns.set(spawn.agentId, update);
-					onUpdate?.({ content: [{ type: "text", text: update.text }], details: buildAsyncDetails(update.jobId) });
+					onUpdate?.({
+						content: [{ type: "text", text: update.text }],
+						details: buildAsyncDetails(update.jobId, true),
+					});
 				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);

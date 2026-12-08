@@ -946,7 +946,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		job.status = "cancelled";
 		job.abortController.abort();
 		this.#wakeCapacityWaiters();
-		this.#scheduleEviction(id);
 		this.#notifyJobsChanged(id);
 		return true;
 	}
@@ -1135,7 +1134,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (job.status !== "running") continue;
 			job.status = "cancelled";
 			job.abortController.abort(reason);
-			this.#scheduleEviction(job.id);
 			this.#notifyJobsChanged(job.id);
 			cancelled = true;
 		}

@@ -5823,7 +5823,6 @@ func (v RpcFrameErrorEvent) MarshalJSON() ([]byte, error) {
 type WidgetPlacement string
 
 const (
-	WidgetPlacementHud         WidgetPlacement = "hud"
 	WidgetPlacementAboveEditor WidgetPlacement = "aboveEditor"
 	WidgetPlacementBelowEditor WidgetPlacement = "belowEditor"
 )
@@ -5834,7 +5833,7 @@ func (v *WidgetPlacement) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := WidgetPlacement(s); value {
-	case WidgetPlacementHud, WidgetPlacementAboveEditor, WidgetPlacementBelowEditor:
+	case WidgetPlacementAboveEditor, WidgetPlacementBelowEditor:
 		*v = value
 		return nil
 	}

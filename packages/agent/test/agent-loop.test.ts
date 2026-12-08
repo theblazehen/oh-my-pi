@@ -2645,6 +2645,7 @@ describe("agentLoop blocking interrupt mode", () => {
 			responses: [{ content: [call("foreground", {}, "tool-1")] }, DONE],
 			interruptMode: "blocking",
 			waitForSteeringMessages: () => steeringWake.promise,
+			getToolContext: withToolCall,
 			...steer,
 		});
 
@@ -2813,6 +2814,7 @@ describe("agentLoop blocking interrupt mode", () => {
 			responses: [{ content: [call("echo", { value: "original" }, "tool-1")] }, DONE],
 			interruptMode: "blocking",
 			beforeToolCall: async () => ({ args: { value: "revised" } }),
+			getToolContext: withToolCall,
 		});
 
 		expect(executedValue).toBe("revised");

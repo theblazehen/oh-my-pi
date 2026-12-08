@@ -48,13 +48,14 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 			return { node: {}, closed: false, close: vi.fn() };
 		}),
 		sessionManager: {
-			getTree: () => [
+			getFullTree: async () => [
 				{ entry: leaf, children: [] },
 				{ entry: other, children: [] },
 			],
 			getLeafId: () => leaf.id,
-			getEntry: (id: string) => [leaf, other].find(entry => entry.id === id),
+			getEntryAsync: async (id: string) => [leaf, other].find(entry => entry.id === id),
 			getBranch: () => [leaf],
+			getBranchAsync: async () => [leaf],
 			getSessionName: () => undefined,
 		},
 		session: {

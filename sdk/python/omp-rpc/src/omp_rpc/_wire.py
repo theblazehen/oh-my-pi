@@ -191,8 +191,8 @@ _LIVE_ROLE_VALUES: Final[frozenset[str]] = frozenset({"user", "assistant"})
 _decode_live_role = cast("Decoder[LiveRole]", literal(_LIVE_ROLE_VALUES))
 
 
-WidgetPlacement: TypeAlias = Literal["hud", "aboveEditor", "belowEditor"]
-_WIDGET_PLACEMENT_VALUES: Final[frozenset[str]] = frozenset({"hud", "aboveEditor", "belowEditor"})
+WidgetPlacement: TypeAlias = Literal["aboveEditor", "belowEditor"]
+_WIDGET_PLACEMENT_VALUES: Final[frozenset[str]] = frozenset({"aboveEditor", "belowEditor"})
 _decode_widget_placement = cast("Decoder[WidgetPlacement]", literal(_WIDGET_PLACEMENT_VALUES))
 
 

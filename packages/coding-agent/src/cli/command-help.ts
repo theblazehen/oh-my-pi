@@ -163,6 +163,10 @@ export const sessionHelp = {
 		"Hand a session to another machine (pack, unpack, moved) or check which sessions a running omp owns (lease)",
 } satisfies CommandMetadata;
 
+export const sessionsHelp = {
+	description: "Browse sessions across projects and resume in their original directory",
+} satisfies CommandMetadata;
+
 export const shareHelp = {
 	description: "Share a saved session via an encrypted link (same as /share)",
 } satisfies CommandMetadata;

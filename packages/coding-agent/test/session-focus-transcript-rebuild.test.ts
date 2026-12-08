@@ -209,7 +209,12 @@ function makeSession(
 		activeToolExecutionUpdates: () => [...activeToolUpdates.values()],
 		getAsyncJobSnapshot: () => ({ running: runningJobIds.map(id => ({ id })) }),
 		hasBuiltInTool: () => true,
-		sessionManager: { getCwd: () => process.cwd(), getEntries: () => messages, getConversationTip: () => undefined },
+		sessionManager: {
+			getCwd: () => process.cwd(),
+			getEntries: () => messages,
+			getTotalEntryCount: () => messages.length,
+			getConversationTip: () => undefined,
+		},
 	};
 
 	return {

@@ -4618,8 +4618,6 @@ pub struct RpcFrameErrorEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WidgetPlacement {
-	#[serde(rename = "hud")]
-	Hud,
 	#[serde(rename = "aboveEditor")]
 	AboveEditor,
 	#[serde(rename = "belowEditor")]
@@ -4630,7 +4628,6 @@ impl WidgetPlacement {
 	/// Wire value.
 	pub fn as_str(self) -> &'static str {
 		match self {
-			Self::Hud => "hud",
 			Self::AboveEditor => "aboveEditor",
 			Self::BelowEditor => "belowEditor",
 		}

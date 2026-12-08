@@ -28,7 +28,7 @@ function createDelayedSession(finalText: string, { defaultPlanMode = false } = {
 	const session = fakePrintSession({
 		sessionManager: {
 			getHeader: () => undefined,
-			buildSessionContext: () => ({ messages: [] }),
+			buildSessionContext: () => ({ messages: [], mode: "none" }),
 			getEntries: () => [],
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},

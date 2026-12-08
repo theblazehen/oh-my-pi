@@ -42,7 +42,8 @@ function harness(draft = "") {
 	const ctx = {
 		sessionManager: {
 			getBranch: () => branch,
-			getEntry: (id: string) => branch.find(e => e.id === id),
+			getBranchAsync: async () => branch,
+			getEntryAsync: async (id: string) => branch.find(e => e.id === id),
 			getLeafId: () => leaf,
 		},
 		session: { navigateTree, isBusyForSnapshot: false, abortForRewind: async () => {} },
