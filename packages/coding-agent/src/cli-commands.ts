@@ -110,6 +110,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.configHelp,
 	},
 	{
+		name: "debug",
+		load: () => import("./commands/debug").then(m => m.default),
+		help: commandHelp.debugHelp,
+	},
+	{
 		name: "dry-balance",
 		load: () => import("./commands/dry-balance").then(m => m.default),
 		help: commandHelp.dryBalanceHelp,
@@ -156,6 +161,16 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.ifBenchHelp,
 	},
 	{
+		name: "wm-bench",
+		load: () => import("./commands/wm-bench").then(m => m.default),
+		help: commandHelp.wmBenchHelp,
+	},
+	{
+		name: "size-bench",
+		load: () => import("./commands/size-bench").then(m => m.default),
+		help: commandHelp.sizeBenchHelp,
+	},
+	{
 		name: "install",
 		load: () => import("./commands/install").then(m => m.default),
 		help: commandHelp.installHelp,
@@ -174,6 +189,11 @@ export const commands: CommandEntry[] = [
 		name: "models",
 		load: () => import("./commands/models").then(m => m.default),
 		help: commandHelp.modelsHelp,
+	},
+	{
+		name: "mv",
+		load: () => import("./commands/mv").then(m => m.default),
+		help: commandHelp.mvHelp,
 	},
 	{
 		name: "plugin",
@@ -212,6 +232,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.shareHelp,
 	},
 	{
+		name: "secrets",
+		load: () => import("./commands/secrets").then(m => m.default),
+		help: commandHelp.secretsHelp,
+	},
+	{
 		name: "session",
 		load: () => import("./commands/session").then(m => m.default),
 		help: commandHelp.sessionHelp,
@@ -225,6 +250,23 @@ export const commands: CommandEntry[] = [
 		name: "shell",
 		load: () => import("./commands/shell").then(m => m.default),
 		help: commandHelp.shellHelp,
+	},
+	// `cli.ts` runs these before the command framework (raw argv passthrough);
+	// the entries list them in `omp --help` and the completions.
+	{
+		name: "zsh",
+		load: () => import("./commands/native-shell").then(m => m.Zsh),
+		help: commandHelp.nativeShellHelp("zsh"),
+	},
+	{
+		name: "bash",
+		load: () => import("./commands/native-shell").then(m => m.Bash),
+		help: commandHelp.nativeShellHelp("bash"),
+	},
+	{
+		name: "sh",
+		load: () => import("./commands/native-shell").then(m => m.Sh),
+		help: commandHelp.nativeShellHelp("sh"),
 	},
 	{
 		name: "read",
@@ -299,7 +341,11 @@ export const commands: CommandEntry[] = [
 		aliases: ["q", "web-search"],
 		help: commandHelp.searchHelp,
 	},
-	{ name: "sessions", load: () => import("./commands/sessions").then(m => m.default) },
+	{
+		name: "sessions",
+		load: () => import("./commands/sessions").then(m => m.default),
+		help: commandHelp.sessionsHelp,
+	},
 ];
 
 const SUBCOMMAND_NAMES = new Set<string>();
@@ -411,6 +457,9 @@ function isLaunchGlobalFlag(arg: string): boolean {
 	);
 }
 
+/** Non-launch subcommands that accept `--config` overlays, so a leading `--config` is forwarded (#17092). */
+const CONFIG_OVERLAY_COMMANDS: ReadonlySet<string> = new Set(["config", "models"]);
+
 /**
  * Drop recognized launch-global flags (and any value they consume) from the
  * leading segment before a hoisted non-launch subcommand. `--cwd` and friends
@@ -419,10 +468,16 @@ function isLaunchGlobalFlag(arg: string): boolean {
  * `node:util.parseArgs` error (#8891). Tokens the launch tables don't recognize
  * are kept, so a subcommand's own leading flags still reach it.
  */
-function stripLaunchGlobalFlags(leading: readonly string[]): string[] {
+function stripLaunchGlobalFlags(sub: string, leading: readonly string[]): string[] {
+	const keepsConfig = CONFIG_OVERLAY_COMMANDS.has(sub);
 	const kept: string[] = [];
 	for (let index = 0; index < leading.length; index += 1) {
 		const arg = leading[index];
+		if (keepsConfig && (arg === "--config" || arg.startsWith("--config="))) {
+			kept.push(arg);
+			if (arg === "--config" && index + 1 < leading.length) kept.push(leading[++index]);
+			continue;
+		}
 		if (isLaunchGlobalFlag(arg)) {
 			if (flagConsumesValue(arg, leading[index + 1])) index += 1;
 			continue;
@@ -460,7 +515,7 @@ export function resolveCliArgv(argv: string[]): ResolvedCliArgv {
 		const sub = argv[subIndex];
 		const leading = argv.slice(0, subIndex);
 		const trailing = argv.slice(subIndex + 1);
-		const forwardedLeading = LAUNCH_FLAG_COMMANDS[sub] === true ? leading : stripLaunchGlobalFlags(leading);
+		const forwardedLeading = LAUNCH_FLAG_COMMANDS[sub] === true ? leading : stripLaunchGlobalFlags(sub, leading);
 		return { argv: [sub, ...forwardedLeading, ...trailing] };
 	}
 	return { argv: ["launch", ...argv] };

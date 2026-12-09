@@ -155,9 +155,12 @@ export function streamGitLabDuo(
 								minP: options.minP,
 								presencePenalty: options.presencePenalty,
 								repetitionPenalty: options.repetitionPenalty,
+								stopSequences: options.stopSequences,
 								maxTokens: options.maxTokens ?? model.maxTokens ?? undefined,
 								signal: options.signal,
 								cacheRetention: options.cacheRetention,
+								omitDemotedReasoning: options.omitDemotedReasoning,
+								relocateDemotedReasoning: options.relocateDemotedReasoning,
 								headers,
 								maxRetryDelayMs: options.maxRetryDelayMs,
 								metadata: options.metadata,
@@ -167,6 +170,7 @@ export function streamGitLabDuo(
 								onPayload: options.onPayload,
 								onResponse: options.onResponse,
 								onSseEvent: options.onSseEvent,
+								onProviderRetry: options.onProviderRetry,
 								fetch: options.fetch,
 								thinkingEnabled: Boolean(anthropicReasoningEffort) && model.reasoning,
 								thinkingBudgetTokens: anthropicReasoningEffort
@@ -175,6 +179,7 @@ export function streamGitLabDuo(
 									: undefined,
 								reasoning: anthropicReasoningEffort,
 								toolChoice: mapAnthropicToolChoice(options.toolChoice),
+								waitForTerminalDrain: options.waitForTerminalDrain,
 							},
 						)
 					: route.api === "openai-responses"
@@ -208,6 +213,7 @@ export function streamGitLabDuo(
 									onPayload: options.onPayload,
 									onResponse: options.onResponse,
 									onSseEvent: options.onSseEvent,
+									onProviderRetry: options.onProviderRetry,
 									fetch: options.fetch,
 									reasoning: reasoningEffort,
 									disableReasoning: options.disableReasoning,
@@ -232,6 +238,8 @@ export function streamGitLabDuo(
 									minP: options.minP,
 									presencePenalty: options.presencePenalty,
 									repetitionPenalty: options.repetitionPenalty,
+									stopSequences: options.stopSequences,
+									frequencyPenalty: options.frequencyPenalty,
 									maxTokens: options.maxTokens ?? model.maxTokens ?? undefined,
 									signal: options.signal,
 									cacheRetention: options.cacheRetention,
@@ -244,6 +252,7 @@ export function streamGitLabDuo(
 									onPayload: options.onPayload,
 									onResponse: options.onResponse,
 									onSseEvent: options.onSseEvent,
+									onProviderRetry: options.onProviderRetry,
 									fetch: options.fetch,
 									reasoning: reasoningEffort,
 									// OpenAICompletionsOptions carries no forceReasoningOff; fold it

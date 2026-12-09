@@ -9,11 +9,22 @@
  * - `openrouter-decisions`: `POST {baseUrl}/decisions` under OpenRouter's
  *   `/api/alpha`; usage adds the billed `cost` in USD.
  * - `workers-ai-systemone`: Cloudflare Workers AI's `POST {baseUrl}/{model}`
- *   (`/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef`). The body
- *   names the model by its last path segment (`clef`), adds a top-level array
- *   of base64 data URLs when images are supplied, and returns Cloudflare's
- *   `{ result, success, errors }` envelope. The credential is a Cloudflare
- *   API token plus the account id the URL needs.
+ *   (`/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef`, or a proxy
+ *   base URL without the placeholder). The body names the model by its last
+ *   path segment (`clef`), adds a top-level array of base64 data URLs when
+ *   images are supplied, and returns Cloudflare's `{ result, success, errors }`
+ *   envelope or, from proxies, the bare System One body. The token travels as
+ *   `Authorization: Bearer`; an account id is required only when `baseUrl`
+ *   carries `<account>`. Gateway headers (`cf-aig-gateway-id`,
+ *   `cf-aig-authorization`) come from the model's configured `headers`.
+ * - `liquid-systemone`: Liquid AI's `POST {baseUrl}/decisions/v1/systemone`.
+ *   Same body, verbatim model, plus a top-level array of base64 data URLs
+ *   when images are supplied.
+ * - `nace-systemone`: Nace's Drex at `POST {baseUrl}/v1/systemone`. The
+ *   `liquid-systemone` body: Drex rejects TypeSafe's `assets` map, so images
+ *   go in a top-level array of base64 data URLs. Drex also rejects any text
+ *   holding a base64 media data URL, so each one in `state`, `instructions` or
+ *   `criteria` is replaced by a description (see {@link describeMediaDataUrls}).
  */
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
@@ -22,6 +33,7 @@ import { embeddedImageDataUrl } from "../images/shared";
 import type { ImageContent } from "../types";
 import {
 	type BoxQuestion,
+	idMap,
 	type JsonValue,
 	type JudgmentRequest,
 	type Question,
@@ -102,7 +114,7 @@ type WireQuestion = Exclude<Question, BoxQuestion> | Omit<BoxQuestion, "image">;
 
 /** `questions` as System One takes them: a box question's `image` only names the image its edges measure locally. */
 function wireQuestions(questions: Questions): Record<string, WireQuestion> {
-	const wire: Record<string, WireQuestion> = {};
+	const wire: Record<string, WireQuestion> = idMap();
 	for (const id in questions) {
 		const question = questions[id];
 		wire[id] = question.type === "box" ? { type: "box", instructions: question.instructions } : question;
@@ -177,7 +189,7 @@ export const openrouterDecisionsWire: JudgmentWire = {
 	},
 };
 
-/** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route. */
+/** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route or a proxy. */
 export const workersAiWire: JudgmentWire = {
 	// Clef's `images` extension: https://developers.cloudflare.com/workers-ai/models/clef/
 	images: {
@@ -189,13 +201,17 @@ export const workersAiWire: JudgmentWire = {
 	},
 	target(baseUrl, model, key) {
 		const credential = parseCloudflareCredential(key);
+		const token = credential?.token ?? key;
+		if (!baseUrl.includes("<account>")) {
+			return { url: `${baseUrl}/${model}`, token };
+		}
 		const accountId = credential?.accountId ?? $env.CLOUDFLARE_ACCOUNT_ID?.trim();
 		if (!accountId) {
 			throw new AIError.ConfigurationError(
 				"Cloudflare account ID is required: log in to Cloudflare Workers AI again or set CLOUDFLARE_ACCOUNT_ID",
 			);
 		}
-		return { url: `${baseUrl.replace("<account>", accountId)}/${model}`, token: credential?.token ?? key };
+		return { url: `${baseUrl.replace("<account>", accountId)}/${model}`, token };
 	},
 	encode: (request, model) => ({
 		state: request.state,
@@ -203,5 +219,70 @@ export const workersAiWire: JudgmentWire = {
 		questions: request.questions,
 		...(request.images?.length ? { images: request.images.map(embeddedImageDataUrl) } : {}),
 	}),
-	decode: payload => (isRecord(payload) ? decodeSystemOne(payload.result) : undefined),
+	decode: payload => (isRecord(payload) ? (decodeSystemOne(payload.result) ?? decodeSystemOne(payload)) : undefined),
+};
+
+/** The verbatim body plus, when images are supplied, a top-level array of their base64 data URLs. */
+function encodeWithImageDataUrls(request: JudgmentRequest, model: string): Record<string, unknown> {
+	return {
+		state: request.state,
+		model,
+		questions: wireQuestions(request.questions),
+		...(request.images?.length ? { images: request.images.map(embeddedImageDataUrl) } : {}),
+	};
+}
+
+/** Liquid AI decision models (`d1.2`, `d1.2-ultra`, and the deprecated `d1.1` and `d1-ultra`). */
+export const liquidWire: JudgmentWire = {
+	...systemOneWire("/decisions/v1/systemone"),
+	// https://docs.liquid.ai/lfm/models/d1.md#image-requirements: JPEG, PNG and WebP only (the API answers
+	// a GIF with 422). The documented 4.5 MB cap covers the whole JSON body; 3 MB of images is 4 MB as
+	// base64, leaving room for state and questions.
+	images: {
+		mimeTypes: ["image/jpeg", "image/png", "image/webp"],
+		maxCount: 8,
+		maxTotalBytes: 3_000_000,
+		maxTotalPatches: 10_000,
+	},
+	encode: encodeWithImageDataUrls,
+};
+
+/**
+ * A base64 data URL of an image, audio, video or PDF type, as Drex finds it in any string of `state`,
+ * `instructions` or `criteria` (case-insensitive, anywhere in the string, even with an empty payload) to
+ * answer 422 `is media (image/png data URL)`. Other types, such as `text/plain`, pass.
+ */
+const MEDIA_DATA_URL =
+	/data:((?:image|audio|video)\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*|application\/pdf)(?:;[^;,\s]*)*;base64,[A-Za-z0-9+/=_-]*/gi;
+
+/** `value` with each media data URL in its strings, never its keys, replaced by `[<type> base64 data URL]`. */
+function describeMediaDataUrls(value: unknown): unknown {
+	if (typeof value === "string") return value.replace(MEDIA_DATA_URL, "[$1 base64 data URL]");
+	if (Array.isArray(value)) return value.map(describeMediaDataUrls);
+	if (!isRecord(value)) return value;
+	// `fromEntries` defines own properties, so a `__proto__` key stays an ordinary key.
+	return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, describeMediaDataUrls(item)]));
+}
+
+/** Nace Drex decision models (`drex-max-v1.1`, `drex-max-finance`, `drex-v2.0`). */
+export const naceWire: JudgmentWire = {
+	...systemOneWire("/v1/systemone"),
+	// https://console.nace.ai/docs/drex/api-reference/systemone: at most 8 images of at most 40 megapixels,
+	// with state, questions and images serialized together at most 4 MiB; 3 MB of images is 4 MB as base64,
+	// leaving room for state and questions.
+	images: {
+		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
+		maxCount: 8,
+		maxTotalBytes: 3_000_000,
+		maxPixels: 40_000_000,
+	},
+	encode: (request, model) =>
+		encodeWithImageDataUrls(
+			{
+				...request,
+				state: describeMediaDataUrls(request.state) as JudgmentRequest["state"],
+				questions: describeMediaDataUrls(request.questions) as Questions,
+			},
+			model,
+		),
 };

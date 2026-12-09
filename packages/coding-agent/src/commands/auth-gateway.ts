@@ -12,7 +12,7 @@ import {
 } from "../cli/auth-gateway-cli";
 import { GATEWAY_API_KEY_SCOPES } from "../cli/auth-gateway-keys";
 import { authGatewayHelp as commandHelp } from "../cli/command-help";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../ui/theme/service";
 
 export default class AuthGateway extends Command {
 	static description = commandHelp.description;
@@ -27,6 +27,17 @@ export default class AuthGateway extends Command {
 	static flags = {
 		json: Flags.boolean({ description: "Output JSON (token/status/check)" }),
 		bind: Flags.string({ description: "Bind address for `serve` (host:port)", char: "b" }),
+		models: Flags.string({
+			description: "Explicitly trusted models.yml for custom providers and routing overrides (serve)",
+		}),
+		concurrency: Flags.string({
+			description:
+				"Per-model concurrent request limits for `serve`, as provider=limit pairs (e.g. ratecloud=4,arliai=2); excess requests wait in arrival order",
+		}),
+		"queue-timeout": Flags.string({
+			description:
+				"Seconds a --concurrency request may wait for a slot before it is shed with a 429 (serve; default 120, max 250)",
+		}),
 		regenerate: Flags.boolean({ description: "Regenerate the gateway bearer token, or the --name key (token)" }),
 		name: Flags.string({
 			description:
@@ -59,6 +70,9 @@ export default class AuthGateway extends Command {
 		"# Boot the gateway against the configured broker\n  omp auth-gateway serve",
 		'# Serve the same routes as JSON lines on stdin/stdout with your own credentials\n  echo \'{"id":1,"path":"/v1/chat/completions","body":{"model":"@smol","messages":[{"role":"user","content":"hi"}]}}\' | omp auth-gateway stdio',
 		"# Boot on a non-default port\n  omp auth-gateway serve --bind=127.0.0.1:4000",
+		"# Add operator-configured providers with broker-held keys\n  omp auth-gateway serve --models=/etc/omp/gateway-models.yml",
+		"# Queue requests beyond a provider's 4 concurrent slots per model, waiting up to 4 minutes\n  omp auth-gateway serve --concurrency=ratecloud=4 --queue-timeout=240",
+		'# Call a configured role (`modelRoles.smol`) through a running serve gateway\n  curl http://127.0.0.1:4000/v1/chat/completions -H \'Content-Type: application/json\' -d \'{"model":"@smol","messages":[{"role":"user","content":"hi"}]}\'',
 		"# Trust client IP headers from a trusted reverse proxy\n  omp auth-gateway serve --trust-proxy-headers",
 		"# Print the gateway bearer token (creates one on first run)\n  omp auth-gateway token",
 		"# Rotate the gateway bearer token\n  omp auth-gateway token --regenerate",
@@ -85,9 +99,12 @@ export default class AuthGateway extends Command {
 			flags: {
 				json: flags.json,
 				bind: flags.bind,
+				models: flags.models,
 				regenerate: flags.regenerate,
 				name: flags.name,
 				revoke: flags.revoke,
+				concurrency: flags.concurrency,
+				queueTimeout: flags["queue-timeout"],
 				scope: flags.scope as AuthGatewayApiKeyScope | undefined,
 				noAuth: flags["no-auth"],
 				trustProxyHeaders: flags["trust-proxy-headers"],
@@ -95,7 +112,7 @@ export default class AuthGateway extends Command {
 				clients: flags.clients,
 			},
 		};
-		await initTheme();
+		initTheme();
 		await runAuthGatewayCommand(cmd);
 	}
 }

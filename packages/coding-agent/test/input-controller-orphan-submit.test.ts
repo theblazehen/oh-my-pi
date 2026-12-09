@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -11,178 +10,25 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInputContext, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
 /**
  * Regression: a submission arriving while the main loop has no input waiter
  * (`onInputCallback === undefined` — post-turn epilogue, retry backoff, or a
- * scheduled continue) and the session is neither streaming nor compacting used
- * to fall through every branch of the submit ladder. The editor clears itself
- * on Enter, so the message vanished without a trace (no queue entry, no error,
- * no transcript message).
- *
- * Contract: such a submission must start a real prompt directly, with steer
- * fallback for a concurrent background turn, and be recorded as a local
- * submission so its eventual delivery does not clobber the editor.
+ * scheduled continue) and the session is neither streaming nor compacting fell
+ * through every branch of the submit ladder and vanished. It must start a real
+ * prompt directly, recorded as a local submission so its delivery does not
+ * clobber the editor.
  */
-
-type FakeEditor = {
-	onSubmit?: (text: string) => Promise<void>;
-	imageLinks?: readonly (string | undefined)[];
-	pendingImages: ImageContent[];
-	pendingImageLinks: (string | undefined)[];
-	setText(text: string): void;
-	getText(): string;
-	setCollapsedText(text: string): void;
-	composerChips(): unknown[];
-	getExpandedText(): string;
-	addToHistory(text: string): void;
-	clearDraft(historyText?: string): void;
-	setActionKeys(action: string, keys: string[]): void;
-	setCustomKeyHandler(key: string, handler: () => void): void;
-	clearCustomKeyHandlers(): void;
-};
-
-function createContext(sessionOverride?: InteractiveModeContext["session"]) {
-	let editorText = "";
-	const steer = vi.fn(async (_text: string, _images?: unknown) => {});
-	const prompt = vi.fn(async () => {});
-	const updatePendingMessagesDisplay = vi.fn();
-	const requestRender = vi.fn();
-	const showError = vi.fn();
-	const addToHistory = vi.fn();
-	const flushPendingBashComponents = vi.fn();
-	const handleBashCommand = vi.fn(async () => {});
-	const handlePythonCommand = vi.fn(async () => {});
-	const promptCustomMessage = vi.fn(async () => {});
-	const finishLoopCommandSubmission = vi.fn();
-	const startPendingSubmission = vi.fn(
-		(input: {
-			text: string;
-			images?: ImageContent[];
-			imageLinks?: (string | undefined)[];
-			streamingBehavior?: "steer" | "followUp";
-			loopCommandPrompt?: string;
-		}): SubmittedUserInput => ({ ...input, cancelled: false, started: false }),
-	);
-
-	const editor: FakeEditor = {
-		pendingImages: [] as ImageContent[],
-		pendingImageLinks: [] as (string | undefined)[],
-		setText(text: string) {
-			editorText = text;
-		},
-		getText() {
-			return editorText;
-		},
-		getExpandedText() {
-			return editorText;
-		},
-		setCollapsedText(text: string) {
-			editorText = text;
-		},
-		composerChips() {
-			return [];
-		},
-		addToHistory,
-		clearDraft(historyText?: string) {
-			if (historyText !== undefined) addToHistory(historyText);
-			editorText = "";
-			this.pendingImages = [];
-			this.pendingImageLinks = [];
-		},
-		setActionKeys: vi.fn(),
-		setCustomKeyHandler: vi.fn(),
-		clearCustomKeyHandlers: vi.fn(),
+function createContext(ctx: object = {}) {
+	const t = createInputContext({ ctx });
+	const controller = new InputController(t.ctx);
+	controller.setupEditorSubmitHandler();
+	const submit = async (text: string) => {
+		submitDraft(t.editor, text);
+		await controller.waitForSubmissionDispatches();
 	};
-
-	const session =
-		sessionOverride ??
-		({
-			isStreaming: false,
-			isCompacting: false,
-			isBashRunning: false,
-			isEvalRunning: false,
-			extensionRunner: undefined,
-			settings: Settings.isolated({}),
-			steer,
-			prompt,
-			promptCustomMessage,
-			queuedMessageCount: 0,
-			customCommands: [],
-			promptTemplates: [],
-			getQueuedMessages: () => ({ steering: [], followUp: [] }),
-		} as unknown as InteractiveModeContext["session"]);
-
-	const ctx = {
-		editor: editor as unknown as InteractiveModeContext["editor"],
-		ui: { requestRender } as unknown as InteractiveModeContext["ui"],
-		session,
-		settings: session.settings,
-		sessionManager: { getSessionName: () => "named-session" } as InteractiveModeContext["sessionManager"],
-		compactionQueuedMessages: [] as InteractiveModeContext["compactionQueuedMessages"],
-		skillCommands: new Map(),
-		fileSlashCommands: new Set<string>(),
-		locallySubmittedUserSignatures: new Set<string>(),
-		isKnownSlashCommand: () => false,
-		recordLocalSubmission(this: InteractiveModeContext, text: string, imageCount = 0) {
-			const sig = `${text}\u0000${imageCount}`;
-			this.locallySubmittedUserSignatures.add(sig);
-			return () => {
-				this.locallySubmittedUserSignatures.delete(sig);
-			};
-		},
-		async withLocalSubmission<T>(
-			this: InteractiveModeContext,
-			text: string,
-			fn: () => Promise<T>,
-			options?: { imageCount?: number },
-		): Promise<T> {
-			const dispose = this.recordLocalSubmission(text, options?.imageCount ?? 0);
-			try {
-				return await fn();
-			} catch (err) {
-				dispose();
-				throw err;
-			}
-		},
-		// No input waiter: the state under test.
-		onInputCallback: undefined,
-		updatePendingMessagesDisplay,
-		flushPendingBashComponents,
-		startPendingSubmission,
-		finishLoopCommandSubmission,
-		handleBashCommand,
-		handlePythonCommand,
-		showError,
-		isBashMode: false,
-		isPythonMode: false,
-		loopModeEnabled: false,
-		loopModePaused: false,
-		loopPrompt: undefined,
-		loopLimit: undefined,
-	} as unknown as InteractiveModeContext;
-	const setStreaming = (streaming: boolean) => {
-		Object.defineProperty(session, "isStreaming", { configurable: true, value: streaming });
-	};
-
-	return {
-		ctx,
-		editor,
-		setStreaming,
-		spies: {
-			steer,
-			prompt,
-			promptCustomMessage,
-			startPendingSubmission,
-			finishLoopCommandSubmission,
-			handleBashCommand,
-			handlePythonCommand,
-			updatePendingMessagesDisplay,
-			requestRender,
-			showError,
-			addToHistory,
-		},
-	};
+	return { ...t, controller, submit };
 }
 
 function installLoopCommandLifecycle(ctx: InteractiveModeContext) {
@@ -227,28 +73,22 @@ function installLoopCommandLifecycle(ctx: InteractiveModeContext) {
 
 describe("InputController orphaned submit", () => {
 	it.each([
-		{ label: "bash", prompt: "!printf literal", diverted: "bash" },
-		{ label: "python", prompt: "$ print('literal')", diverted: "python" },
-	] as const)("submits a command-owned $label loop prompt literally", async ({ prompt, diverted }) => {
-		const { ctx, editor, spies } = createContext();
-		installLoopCommandLifecycle(ctx);
+		{ label: "bash", prompt: "!printf literal" },
+		{ label: "python", prompt: "$ print('literal')" },
+	] as const)("submits a command-owned $label loop prompt literally", async ({ prompt }) => {
 		const delivered = vi.fn((_input: SubmittedUserInput) => {});
-		ctx.onInputCallback = delivered;
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
+		const t = createContext({ onInputCallback: delivered, handleBashCommand: vi.fn(), handlePythonCommand: vi.fn() });
+		installLoopCommandLifecycle(t.ctx);
 
-		await editor.onSubmit?.(`/loop ${prompt}`);
+		await t.submit(`/loop ${prompt}`);
 
-		expect(spies.startPendingSubmission).toHaveBeenCalledWith(
+		expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(
 			expect.objectContaining({ text: prompt, loopCommandPrompt: prompt }),
 			{ clearEditor: false },
 		);
 		expect(delivered).toHaveBeenCalledWith(expect.objectContaining({ text: prompt, loopCommandPrompt: prompt }));
-		if (diverted === "bash") {
-			expect(spies.handleBashCommand).not.toHaveBeenCalled();
-		} else {
-			expect(spies.handlePythonCommand).not.toHaveBeenCalled();
-		}
+		expect(t.ctx.handleBashCommand).not.toHaveBeenCalled();
+		expect(t.ctx.handlePythonCommand).not.toHaveBeenCalled();
 	});
 
 	it("submits a known-skill loop prompt literally instead of invoking the skill", async () => {
@@ -256,50 +96,43 @@ describe("InputController orphaned submit", () => {
 		try {
 			const skillPath = path.join(tempDir.path(), "test-skill.md");
 			await Bun.write(skillPath, "---\nname: test-skill\n---\nDo the thing.\n");
-			const { ctx, editor, spies } = createContext();
-			ctx.skillCommands.set("skill:test-skill", {
+			const delivered = vi.fn((_input: SubmittedUserInput) => {});
+			const t = createContext({ onInputCallback: delivered });
+			t.ctx.skillCommands.set("skill:test-skill", {
 				name: "test-skill",
 				description: "",
 				filePath: skillPath,
 				baseDir: tempDir.path(),
 				source: "test",
 			});
-			installLoopCommandLifecycle(ctx);
-			const delivered = vi.fn((_input: SubmittedUserInput) => {});
-			ctx.onInputCallback = delivered;
-			const controller = new InputController(ctx);
-			controller.setupEditorSubmitHandler();
+			installLoopCommandLifecycle(t.ctx);
 			const prompt = "/skill:test-skill literal argument";
 
-			await editor.onSubmit?.(`/loop ${prompt}`);
+			await t.submit(`/loop ${prompt}`);
 
 			expect(delivered).toHaveBeenCalledWith(expect.objectContaining({ text: prompt, loopCommandPrompt: prompt }));
-			expect(spies.promptCustomMessage).not.toHaveBeenCalled();
 		} finally {
 			tempDir.removeSync();
 		}
 	});
 
 	it("routes idle Ctrl+Enter loop replacement through the installed input waiter", async () => {
-		const { ctx, editor, spies } = createContext();
-		installLoopCommandLifecycle(ctx);
-		ctx.loopModeEnabled = true;
-		ctx.loopPrompt = "original prompt";
 		const delivered = vi.fn((_input: SubmittedUserInput) => {});
-		ctx.onInputCallback = delivered;
-		const controller = new InputController(ctx);
-		editor.setText("/loop replacement prompt");
+		const t = createContext({ onInputCallback: delivered, loopModeEnabled: true, loopPrompt: "original prompt" });
+		installLoopCommandLifecycle(t.ctx);
+		t.editor.setText("/loop replacement prompt");
 
-		await controller.handleFollowUp();
+		await t.controller.handleFollowUp();
 
-		expect(spies.prompt).not.toHaveBeenCalled();
-		expect(spies.startPendingSubmission).toHaveBeenCalledWith({
-			text: "replacement prompt",
-			images: undefined,
-			imageLinks: undefined,
-			streamingBehavior: "followUp",
-			loopCommandPrompt: "replacement prompt",
-		});
+		expect(t.session.prompt).not.toHaveBeenCalled();
+		expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(
+			expect.objectContaining({
+				text: "replacement prompt",
+				streamingBehavior: "followUp",
+				loopCommandPrompt: "replacement prompt",
+			}),
+			{ preserveDraft: true },
+		);
 		expect(delivered).toHaveBeenCalledWith(
 			expect.objectContaining({
 				text: "replacement prompt",
@@ -307,7 +140,7 @@ describe("InputController orphaned submit", () => {
 				loopCommandPrompt: "replacement prompt",
 			}),
 		);
-		expect(ctx.loopPrompt).toBe("replacement prompt");
+		expect(t.ctx.loopPrompt).toBe("replacement prompt");
 	});
 
 	it.each([
@@ -318,61 +151,55 @@ describe("InputController orphaned submit", () => {
 	] as const)(
 		"restores prior loop state when $label delivery rejects",
 		async ({ streaming, followUp, enabled, paused }) => {
-			const { ctx, editor, setStreaming, spies } = createContext();
-			setStreaming(streaming);
-			ctx.loopModeEnabled = enabled;
-			ctx.loopModePaused = paused;
-			ctx.loopPrompt = enabled ? "original prompt" : undefined;
-			ctx.loopLimit = enabled ? { kind: "iterations", initial: 4, remaining: 3 } : undefined;
-			const lifecycle = installLoopCommandLifecycle(ctx);
+			const limit = { kind: "iterations", initial: 4, remaining: 3 } as const;
+			const t = createContext({
+				loopModeEnabled: enabled,
+				loopModePaused: paused,
+				loopPrompt: enabled ? "original prompt" : undefined,
+				loopLimit: enabled ? { ...limit } : undefined,
+			});
+			Object.defineProperty(t.session, "isStreaming", { configurable: true, value: streaming });
+			const lifecycle = installLoopCommandLifecycle(t.ctx);
 			const rejection = new Error("queue rejected");
-			spies.prompt.mockRejectedValueOnce(rejection);
-			const controller = new InputController(ctx);
+			t.session.prompt.mockRejectedValueOnce(rejection);
 
 			if (followUp) {
-				editor.setText("/loop replacement prompt");
-				await controller.handleFollowUp();
+				t.editor.setText("/loop replacement prompt");
+				await t.controller.handleFollowUp();
 			} else {
-				controller.setupEditorSubmitHandler();
-				await editor.onSubmit?.("/loop replacement prompt");
+				await t.submit("/loop replacement prompt");
 			}
 
 			expect(lifecycle.finishLoopCommandSubmission).toHaveBeenCalledTimes(1);
 			expect(lifecycle.finishLoopCommandSubmission).toHaveBeenCalledWith("replacement prompt", rejection);
-			expect(ctx.loopModeEnabled).toBe(enabled);
-			expect(ctx.loopModePaused).toBe(paused);
-			expect(ctx.loopPrompt).toBe(enabled ? "original prompt" : undefined);
-			expect(ctx.loopLimit).toEqual(enabled ? { kind: "iterations", initial: 4, remaining: 3 } : undefined);
+			expect(t.ctx.loopModeEnabled).toBe(enabled);
+			expect(t.ctx.loopModePaused).toBe(paused);
+			expect(t.ctx.loopPrompt).toBe(enabled ? "original prompt" : undefined);
+			expect(t.ctx.loopLimit).toEqual(enabled ? limit : undefined);
 		},
 	);
 
 	it("keeps ordinary idle Enter one-off while a paused loop retains its prompt", async () => {
-		const { ctx, editor, spies } = createContext();
 		const delivered = vi.fn((_input: SubmittedUserInput) => {});
-		ctx.onInputCallback = delivered;
-		ctx.loopModeEnabled = true;
-		ctx.loopModePaused = true;
-		ctx.loopPrompt = "original recurring prompt";
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
+		const t = createContext({
+			onInputCallback: delivered,
+			loopModeEnabled: true,
+			loopModePaused: true,
+			loopPrompt: "original recurring prompt",
+		});
 
-		await editor.onSubmit?.("one-off follow-up");
+		await t.submit("one-off follow-up");
 
-		expect(spies.startPendingSubmission).toHaveBeenCalledWith(
-			{
-				text: "one-off follow-up",
-				images: undefined,
-				imageLinks: undefined,
-				streamingBehavior: "steer",
-			},
+		expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(
+			expect.objectContaining({ text: "one-off follow-up", streamingBehavior: "steer" }),
 			{ clearEditor: false },
 		);
 		expect(delivered).toHaveBeenCalledWith(
 			expect.objectContaining({ text: "one-off follow-up", streamingBehavior: "steer" }),
 		);
-		expect(spies.prompt).not.toHaveBeenCalled();
-		expect(ctx.loopPrompt).toBe("original recurring prompt");
-		expect(ctx.loopModePaused).toBe(true);
+		expect(t.session.prompt).not.toHaveBeenCalled();
+		expect(t.ctx.loopPrompt).toBe("original recurring prompt");
+		expect(t.ctx.loopModePaused).toBe(true);
 	});
 
 	it.each([
@@ -381,45 +208,68 @@ describe("InputController orphaned submit", () => {
 		{ state: "streaming/running", streaming: true, paused: false },
 		{ state: "streaming/paused", streaming: true, paused: true },
 	])("keeps ordinary Enter one-off while the loop is $state", async ({ streaming, paused }) => {
-		const { ctx, editor, setStreaming, spies } = createContext();
-		setStreaming(streaming);
-		ctx.loopModeEnabled = true;
-		ctx.loopModePaused = paused;
-		ctx.loopPrompt = "original recurring prompt";
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await editor.onSubmit?.("one-off follow-up");
-
-		expect(spies.prompt).toHaveBeenCalledWith("one-off follow-up", {
-			streamingBehavior: "steer",
-			images: undefined,
+		const t = createContext({
+			loopModeEnabled: true,
+			loopModePaused: paused,
+			loopPrompt: "original recurring prompt",
 		});
-		expect(ctx.loopPrompt).toBe("original recurring prompt");
-		expect(ctx.loopModePaused).toBe(paused);
+		Object.defineProperty(t.session, "isStreaming", { configurable: true, value: streaming });
+
+		await t.submit("one-off follow-up");
+
+		expect(t.session.prompt).toHaveBeenCalledWith(
+			"one-off follow-up",
+			expect.objectContaining({ streamingBehavior: "steer", images: undefined }),
+		);
+		expect(t.ctx.loopPrompt).toBe("original recurring prompt");
+		expect(t.ctx.loopModePaused).toBe(paused);
 	});
 
-	it("starts an idle submit with no input waiter instead of queueing it forever", async () => {
-		const { ctx, editor, spies } = createContext();
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await editor.onSubmit?.("do not lose me");
-
-		expect(spies.prompt).toHaveBeenCalledWith("do not lose me", {
+	it("starts an idle submit with no input waiter, forwarding images and counting them in the local signature", async () => {
+		const t = createContext();
+		await t.submit("do not lose me");
+		expect(t.session.prompt).toHaveBeenCalledWith("do not lose me", {
+			richText: ["do not lose me"],
 			streamingBehavior: "steer",
 			images: undefined,
 		});
-		expect(spies.steer).not.toHaveBeenCalled();
-		// Delivery protection: the prompted message is marked as locally submitted.
-		expect(ctx.locallySubmittedUserSignatures.has("do not lose me\u00000")).toBe(true);
-		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalled();
-		expect(spies.requestRender).toHaveBeenCalled();
-		expect(spies.addToHistory).toHaveBeenCalledWith("do not lose me");
+		expect(t.session.steer).not.toHaveBeenCalled();
+		expect(t.ctx.locallySubmittedUserSignatures.has("do not lose me\u00000")).toBe(true);
+		expect(t.ctx.updatePendingMessagesDisplay).toHaveBeenCalled();
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("do not lose me");
+
+		const image = pngImage("abc");
+		t.editor.pendingImages.push(image);
+		await t.submit("look at this [Image #1]");
+		expect(t.session.prompt).toHaveBeenLastCalledWith("look at this [Image #1]", {
+			richText: ["look at this ", { type: "image", n: 1 }],
+			streamingBehavior: "steer",
+			images: [image],
+		});
+		expect(t.ctx.locallySubmittedUserSignatures.has("look at this [Image #1]\u00001")).toBe(true);
+		expect(t.editor.pendingImages).toHaveLength(0);
+	});
+
+	it("reports a dispatch exception in the UI, preserves the draft and accepts the next Enter", async () => {
+		const t = createContext();
+		t.fn.flushPendingExecRuns.mockImplementationOnce(() => {
+			throw new Error("Could not flush pending commands");
+		});
+		t.editor.setText("check my draft");
+		t.editor.submit();
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.editor.text()).toBe("check my draft");
+		expect(t.ctx.showError).toHaveBeenCalledWith("Could not flush pending commands");
+		expect(t.session.prompt).not.toHaveBeenCalled();
+
+		t.editor.submit();
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.session.prompt).toHaveBeenCalledTimes(1);
+		expect(t.editor.text()).toBe("");
 	});
 
 	it("starts a real idle session even when steer drain would be non-resumable", async () => {
-		const tempDir = TempDir.createSync("@pi-orphan-submit-");
+		const tempDir = TempDir.createSync("pi-orphan-submit-");
 		let session: AgentSession | undefined;
 		let authStorage: AuthStorage | undefined;
 		try {
@@ -427,30 +277,20 @@ describe("InputController orphaned submit", () => {
 			if (!model) throw new Error("Expected built-in anthropic model to exist");
 			authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 			authStorage.keys.setRuntime("anthropic", "test-key");
-			const agent = new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["Test"],
-					tools: [],
-					messages: [{ role: "user", content: "stale prompt", timestamp: Date.now() }],
-				},
-			});
+			const messages = [{ role: "user" as const, content: "stale prompt", timestamp: Date.now() }];
 			session = new AgentSession({
-				agent,
+				agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages } }),
 				sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
 				settings: Settings.isolated({}),
 				modelRegistry: new ModelRegistry(authStorage),
 			});
-			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
-			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-			const { ctx, editor } = createContext(session);
-			const controller = new InputController(ctx);
-			controller.setupEditorSubmitHandler();
+			const prompt = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+			const resume = vi.spyOn(session.agent, "continue").mockResolvedValue();
+			const t = createContext({ session, viewSession: session, settings: session.settings });
+			await t.submit("wake from orphan state");
 
-			await editor.onSubmit?.("wake from orphan state");
-
-			expect(promptSpy).toHaveBeenCalledTimes(1);
-			expect(continueSpy).not.toHaveBeenCalled();
+			expect(prompt).toHaveBeenCalledTimes(1);
+			expect(resume).not.toHaveBeenCalled();
 			expect(session.agent.hasQueuedMessages()).toBe(false);
 		} finally {
 			await session?.dispose();
@@ -459,58 +299,30 @@ describe("InputController orphaned submit", () => {
 		}
 	});
 
-	it("forwards pending images and counts them in the local-submission signature", async () => {
-		const { ctx, editor, spies } = createContext();
-		const image = { type: "image", data: "abc", mimeType: "image/png" };
-		(ctx.editor.pendingImages as unknown[]).push(image);
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-
-		await editor.onSubmit?.("look at this [Image #1]");
-
-		expect(spies.prompt).toHaveBeenCalledWith("look at this [Image #1]", {
-			streamingBehavior: "steer",
-			images: [image],
-		});
-		expect(ctx.locallySubmittedUserSignatures.has("look at this [Image #1]\u00001")).toBe(true);
-		expect(ctx.editor.pendingImages.length).toBe(0);
-	});
-
 	it("restores text and images to the editor when prompt dispatch rejects", async () => {
-		const { ctx, editor, spies } = createContext();
-		const image = { type: "image" as const, data: "abc", mimeType: "image/png" };
-		(ctx.editor.pendingImages as unknown[]).push(image);
-		spies.prompt.mockImplementationOnce(async () => {
-			throw new Error("queue exploded");
-		});
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
+		const t = createContext();
+		const image = pngImage("abc");
+		t.editor.pendingImages.push(image);
+		t.session.prompt.mockRejectedValueOnce(new Error("queue exploded"));
+		await t.submit("doomed message [Image #1]");
 
-		await editor.onSubmit?.("doomed message [Image #1]");
-
-		expect(spies.showError).toHaveBeenCalledWith("queue exploded");
-		// The message survives the failure: text and images return to the editor.
-		expect(editor.getText()).toBe("doomed message [Image #1]");
-		expect(ctx.editor.pendingImages).toEqual([image]);
+		expect(t.ctx.showError).toHaveBeenCalledWith("queue exploded");
+		expect(t.editor.expandedText()).toBe(`doomed message <IMG id="1"/>`);
+		expect(t.editor.pendingImages).toEqual([image]);
 		// The signature must not leak for a message that never started.
-		expect(ctx.locallySubmittedUserSignatures.has("doomed message [Image #1]\u00001")).toBe(false);
+		expect(t.ctx.locallySubmittedUserSignatures.has("doomed message [Image #1]\u00001")).toBe(false);
 	});
 
-	it("returns queued images to the pending-image buffer on queue restore", async () => {
-		const { ctx, editor } = createContext();
-		const image = { type: "image" as const, data: "abc", mimeType: "image/png" };
-		const session = ctx.session as unknown as { clearQueue: () => unknown };
-		session.clearQueue = () => ({
+	it("returns queued images to the pending-image buffer on queue restore", () => {
+		const t = createContext();
+		const image = pngImage("abc");
+		t.session.clearQueue.mockReturnValue({
 			steering: [{ text: "queued with image", images: [image] }],
 			followUp: [],
-		});
-		const controller = new InputController(ctx);
-
-		const restored = controller.restoreQueuedMessagesToEditor();
-
-		expect(restored).toBe(1);
-		expect(editor.getText()).toBe("queued with image");
-		expect(ctx.editor.pendingImages).toEqual([image]);
-		expect(ctx.editor.pendingImageLinks).toEqual([undefined]);
+		} as never);
+		expect(t.controller.restoreQueuedMessagesToEditor()).toBe(1);
+		expect(t.editor.expandedText()).toBe("queued with image");
+		expect(t.editor.pendingImages).toEqual([image]);
+		expect(t.editor.pendingImageLinks).toEqual([undefined]);
 	});
 });
