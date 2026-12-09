@@ -88,14 +88,14 @@ async function headers(
 	return result;
 }
 
-function collectResponse(response: HostedResponse): ImageGenerationResult {
+function collectResponse(response: HostedResponse, fallbackMimeType: string): ImageGenerationResult {
 	const images: GeneratedImage[] = [];
 	const texts: string[] = [];
 	for (const output of response.output ?? []) {
 		if (output.type === "image_generation_call" && output.result) {
 			images.push({
 				data: output.result,
-				mimeType: sniffBase64ImageMimeType(output.result) ?? "image/webp",
+				mimeType: sniffBase64ImageMimeType(output.result) ?? fallbackMimeType,
 				...(output.size ? { size: output.size } : {}),
 				...(output.quality ? { quality: output.quality } : {}),
 			});
@@ -117,7 +117,11 @@ function collectResponse(response: HostedResponse): ImageGenerationResult {
 	};
 }
 
-async function parseSse(response: Response, signal?: AbortSignal): Promise<ImageGenerationResult> {
+async function parseSse(
+	response: Response,
+	signal: AbortSignal | undefined,
+	fallbackMimeType: string,
+): Promise<ImageGenerationResult> {
 	if (!response.body) {
 		throw new AIError.ProviderResponseError("OpenAI hosted image response has no body", { kind: "empty-body" });
 	}
@@ -137,7 +141,10 @@ async function parseSse(response: Response, signal?: AbortSignal): Promise<Image
 			completed = event.response;
 		}
 	}
-	return collectResponse(completed?.output?.length ? completed : { ...completed, output: fallbackOutput });
+	return collectResponse(
+		completed?.output?.length ? completed : { ...completed, output: fallbackOutput },
+		fallbackMimeType,
+	);
 }
 
 /**
@@ -171,23 +178,27 @@ export async function generateHostedImage(
 	if (carrier.api !== "openai-responses" && carrier.api !== "openai-codex-responses") {
 		throw new AIError.ValidationError(`Hosted image carrier API ${carrier.api} is unsupported`);
 	}
-	const stream = carrier.api === "openai-codex-responses";
-	const inputText = stream ? withCodexFormatDirective(request) : request.prompt;
+	const inputText = carrier.api === "openai-codex-responses" ? withCodexFormatDirective(request) : request.prompt;
 	const content: Array<Record<string, unknown>> = [{ type: "input_text", text: inputText }];
 	for (const image of request.inputImages ?? []) {
 		content.push({ type: "input_image", detail: "auto", image_url: toDataUrl(image) });
 	}
 	const size = resolveOpenAIImageSize(request.aspectRatio, request.imageSize);
+	// Codex runs the image tool with its default output format (PNG); the API-key route asks for WebP.
+	const codexImage = model.api === "openai-codex-responses";
+	const fallbackMimeType = codexImage ? "image/png" : "image/webp";
 	const tool = {
 		type: "image_generation",
 		action: content.length > 1 ? "edit" : "generate",
-		output_format: "webp",
+		...(codexImage ? {} : { output_format: "webp" }),
 		...(size ? { size } : {}),
 		// A chat model generating on its own lets the host pick the image model.
 		...(model.api === "openai-responses" && modelKind(model) === "image"
 			? { model: model.requestModelId ?? model.id }
 			: {}),
 	};
+	// Codex hosted image requests require the Responses SSE route, including through OpenAI-compatible proxies.
+	const stream = codexImage || carrier.api === "openai-codex-responses";
 	const body = {
 		model: carrier.requestModelId ?? carrier.id,
 		input: [{ role: "user", content }],
@@ -215,7 +226,7 @@ export async function generateHostedImage(
 				);
 			}
 			if (stream || response.headers.get("content-type")?.includes("text/event-stream")) {
-				return parseSse(response, options.signal);
+				return parseSse(response, options.signal, fallbackMimeType);
 			}
 			const value = (await response.json()) as HostedResponse;
 			if (value.error) throw new AIError.ProviderResponseError(value.error.message ?? "OpenAI image request failed");
@@ -224,7 +235,7 @@ export async function generateHostedImage(
 					kind: "envelope",
 				});
 			}
-			return collectResponse(value);
+			return collectResponse(value, fallbackMimeType);
 		},
 		{ signal: options.signal },
 	);
