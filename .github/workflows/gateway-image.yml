@@ -2,7 +2,7 @@ name: Gateway image
 
 on:
   push:
-    branches: [gateway]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
