@@ -96,6 +96,9 @@ describe("TSP framing", () => {
 		{ ev: "change", sf: "s:1", id: "a.doc", text: "# Plan\n\nnew body\n" },
 		{ ev: "change", sf: "s:1", id: "a.img", value: { mime: "image/jpeg", data: "QUJD", w: 640, h: 480 } },
 		...[true, 5, "x", ["a"], null].map(value => ({ ev: "change", sf: "s", id: "p", item: "i", value })),
+		{ ev: "change", sf: "s", id: "f.cb", value: "on", checked: true, name: "cb", values: { cb: true, mode: null } },
+		{ ev: "change", sf: "s", id: "f.r", value: "b", checked: false },
+		{ ev: "action", sf: "s", id: "f.go", act: "submit", values: { tags: ["a", "b"], mode: "fast" } },
 		// Unknown fields pass through.
 		{ ev: "toggle", sf: "s", id: "a", collapsed: true, future: 1 },
 	])("decodes %j", event => {
@@ -122,6 +125,9 @@ describe("TSP framing", () => {
 		{ ...picture, value: { mime: "image/png", data: "QUJD", w: 640 } },
 		{ ev: "toggle", sf: "s", id: "m", collapsed: true, open: null },
 		{ ev: "action", sf: "s", id: "m", act: "show", checked: "false" },
+		{ ev: "change", sf: "s", id: "f.cb", value: "on", checked: "true" },
+		{ ev: "change", sf: "s", id: "f.cb", value: true, checked: true },
+		{ ev: "action", sf: "s", id: "f.go", act: "submit", values: { n: 5 } },
 		{ ev: "range", sf: "s:1", id: "pk", from: "1200", to: 1236 },
 		{ ev: "range", sf: "s:1", id: "pk", from: 1200 },
 		{ ev: "send", sf: "", id: "a", text: "x" },

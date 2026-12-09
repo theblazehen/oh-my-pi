@@ -7,7 +7,7 @@
  * {@link KeyEvent} for keys its widget did not consume.
  */
 
-import type { TspPicture } from "@oh-my-pi/pi-wire";
+import type { TspFormValues, TspPicture } from "@oh-my-pi/pi-wire";
 
 /** A semantic UI event, addressed to the node it names (`key` is that node's keypath in its root). */
 export type UiEvent =
@@ -30,6 +30,8 @@ export type UiEvent =
 			readonly mods: readonly string[];
 			/** A `menu` check or radio row's new state. */
 			readonly checked?: boolean;
+			/** The enclosing `el` form's controls, when the node sits in one. */
+			readonly values?: TspFormValues;
 	  }
 	/** A typed value changed (prefs rows, picker toggles); `null` resets to the default. */
 	| {
@@ -40,6 +42,15 @@ export type UiEvent =
 	  }
 	/** An `image` node's annotated picture (Tern's annotator, on Done). */
 	| { readonly type: "change"; readonly key: string; readonly value: TspPicture }
+	/** An `el` checkbox or radio the user flipped (Tern already draws the flip); mirror it as `checked`. */
+	| {
+			readonly type: "control";
+			readonly key: string;
+			readonly value: string;
+			readonly checked: boolean;
+			readonly name?: string;
+			readonly values?: TspFormValues;
+	  }
 	/** An edit over the selection of an `editor`/`input` (see {@link TextEdit}). */
 	| ({ readonly type: "edit"; readonly key: string } & TextEdit)
 	/** Undo the last change to an `editor`/`input`'s text. */

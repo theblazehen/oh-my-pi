@@ -1289,6 +1289,36 @@ describe("native events", () => {
 		]);
 	});
 
+	it("delivers an `el` checkbox flip as `control` and a form action with the form's values", async () => {
+		const events: UiEvent[] = [];
+		const h = await mount(() => ({
+			main: [
+				<el key="form" tag="form" onEvent={e => events.push(e)}>
+					<el key="notify" tag="input" type="checkbox" name="notify" />
+					<el key="go" tag="button" text="Go" />
+				</el>,
+			],
+		}));
+		const sf = "s:t";
+		// An `el` change names no `item`: before Tern 0.4.4 support it was dropped as malformed.
+		h.fire(
+			{
+				ev: "change",
+				sf,
+				id: "main/form/notify",
+				value: "on",
+				checked: true,
+				name: "notify",
+				values: { notify: true },
+			},
+			{ ev: "action", sf, id: "main/form/go", act: "submit", values: { notify: true } },
+		);
+		expect(events).toEqual([
+			{ type: "control", key: "notify", value: "on", checked: true, name: "notify", values: { notify: true } },
+			{ type: "action", key: "go", act: "submit", mods: [], values: { notify: true } },
+		]);
+	});
+
 	it("keeps a controlled menu open and checked in sync with Tern's pointer events", async () => {
 		const open = signal(false);
 		const checked = signal(true);

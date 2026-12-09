@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Tern Surface Protocol types for `el` `input` checkbox/radio props, `el` form `values` on `action` events, and `el` checkbox/radio `change` events.
+
 ## [19.4.9] - 2026-12-08
 
 ### Added

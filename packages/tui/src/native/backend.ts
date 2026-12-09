@@ -127,9 +127,20 @@ function toUiEvent(
 				mods: event.mods ?? [],
 				...(event.value === undefined ? {} : { value: event.value }),
 				...(event.checked === undefined ? {} : { checked: event.checked }),
+				...(event.values === undefined ? {} : { values: event.values }),
 			};
 		case "change":
 			if ("text" in event) return { type: "docChange", key, text: event.text };
+			if ("checked" in event) {
+				return {
+					type: "control",
+					key,
+					value: event.value,
+					checked: event.checked,
+					...(event.name === undefined ? {} : { name: event.name }),
+					...(event.values === undefined ? {} : { values: event.values }),
+				};
+			}
 			return "item" in event
 				? { type: "change", key, item: event.item, value: event.value }
 				: { type: "change", key, value: event.value };
