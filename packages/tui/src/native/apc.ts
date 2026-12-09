@@ -196,6 +196,12 @@ function isChangeValue(v: unknown): boolean {
 	return v === null || isBoolean(v) || isNumber(v) || isString(v) || isStrings(v);
 }
 
+/** A `TspFormValues`: each control a radio group's value (or null), a checkbox's state, or checked values. */
+function isFormValues(v: unknown): boolean {
+	if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+	return Object.values(v).every(value => value === null || isBoolean(value) || isString(value) || isStrings(value));
+}
+
 type Check = (v: unknown) => boolean;
 type Shape = Readonly<Record<string, Check>>;
 type EventShape<E> = E extends TspEvent ? Record<Exclude<keyof E, "ev">, Check> & Shape : never;
@@ -234,11 +240,28 @@ const EVENT_SHAPES = {
 	activate: [{ ...UI, item: isString }],
 	range: [{ ...UI, from: isNumber, to: isNumber }],
 	action: [
-		{ ...UI, act: isString, value: optional(isString), mods: optional(isStrings), checked: optional(isBoolean) },
+		{
+			...UI,
+			act: isString,
+			value: optional(isString),
+			mods: optional(isStrings),
+			checked: optional(isBoolean),
+			values: optional(isFormValues),
+		},
 	],
 	change: [
 		{ ...UI, item: isString, value: isChangeValue, text: absent },
 		{ ...UI, value: isPicture, item: absent, text: absent },
+		// An `el` checkbox/radio names no `item`; Tern 0.4.4+ sends it with `checked` (once dropped as malformed).
+		{
+			...UI,
+			value: isString,
+			checked: isBoolean,
+			name: optional(isString),
+			values: optional(isFormValues),
+			item: absent,
+			text: absent,
+		},
 		{ ...UI, text: isString },
 	],
 	comment: [

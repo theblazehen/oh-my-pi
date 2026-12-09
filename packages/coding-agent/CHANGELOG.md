@@ -22,6 +22,7 @@
 - Removed forked task contexts and the task `source` option; subagents start fresh while ordinary session forks remain available.
 ### Fixed
 
+- Fixed `generate_image` through custom OpenAI-compatible providers: a custom `openai-codex-responses` image-kind model now streams its hosted request through the provider's `openai-responses` carrier (such as `codex/gpt-*`) and keeps the image tool's default PNG output.
 - Fixed `write` making Rust source files beginning with `#![...]` executable instead of preserving their permissions ([#15858](https://github.com/can1357/oh-my-pi/issues/15858)).
 - Fixed the startup status bar preview showing a previous session's model instead of the default model ([#15865](https://github.com/can1357/oh-my-pi/issues/15865)).
 - Fixed `length`-stop recovery with a lowered `compaction.thresholdTokens` counting the discarded output against the threshold, so a reasoning-only cut compacted without the retry hint and a truncated answer was discarded instead of kept ([#15870](https://github.com/can1357/oh-my-pi/issues/15870))

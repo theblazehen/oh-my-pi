@@ -1456,9 +1456,11 @@ export interface TspChartProps {
 }
 
 /**
- * A plain HTML element of an allowed tag (`div`, `span`, `p`, `ul`, `li`, `table`, `button`, …; no `svg`),
- * drawn as `<tag class="sf sf-el …class">`: its `text`, then its children. Only the tag's user-agent defaults
- * apply; the look comes from the program's stylesheets (`s`, feature `styles`).
+ * A plain HTML element of an allowed tag (`div`, `span`, `p`, `ul`, `li`, `table`, `button`, `form`, `input`, …;
+ * no `svg`), drawn as `<tag class="sf sf-el …class">`: its `text`, then its children. Only the tag's user-agent
+ * defaults apply; the look comes from the program's stylesheets (`s`, feature `styles`). An `input` of `type`
+ * checkbox or radio draws a control that flips locally and reports `change`; a `form` groups controls for the
+ * `values` its events carry.
  */
 export interface TspElProps {
 	tag?: string;
@@ -1468,7 +1470,23 @@ export interface TspElProps {
 	text?: string;
 	/** `data-*`, `aria-*`, `role`, `colspan`, `rowspan`. */
 	attrs?: Readonly<Record<string, string | number | boolean>>;
+	/** `input` only. */
+	type?: "checkbox" | "radio";
+	/** `input` only: its name in the form's `values` and its radio group. */
+	name?: string;
+	/** `input` only: the value it reports (default `"on"`). */
+	value?: string;
+	/** `input` only: the program-owned checked state; a change of it drops the user's local flip. */
+	checked?: boolean;
+	/** `input` only: dimmed, never flips, left out of `values`. */
+	disabled?: boolean;
 }
+
+/**
+ * The named, enabled controls of the `el` `form` around an event's node, as drawn: a radio group's checked
+ * value (or null), one checkbox's state, or several checkboxes' checked values in document order.
+ */
+export type TspFormValues = Readonly<Record<string, string | boolean | null | readonly string[]>>;
 
 /** Engine-produced shell presentation; hosts render rows and forward controls, never syntax or history. */
 export interface TspShellProps {
@@ -1693,7 +1711,10 @@ export type TspEvent =
 	| { ev: "activate"; sf: string; id: string; item: string }
 	/** A windowed picker's placeholder rows `from … to - 1` (whole-list indices) came into sight. */
 	| { ev: "range"; sf: string; id: string; from: number; to: number }
-	/** A click or `swipe` action; a `menu` check or radio row adds its new `checked` state. */
+	/**
+	 * A click or `swipe` action; a `menu` check or radio row adds its new `checked` state, and a node inside an
+	 * `el` `form` adds the form's `values`.
+	 */
 	| {
 			ev: "action";
 			sf: string;
@@ -1702,6 +1723,7 @@ export type TspEvent =
 			value?: string;
 			mods?: readonly string[];
 			checked?: boolean;
+			values?: TspFormValues;
 	  }
 	/** A typed value changed by pointer (prefs rows, picker toggles); `null` resets to the default. */
 	| {
@@ -1710,6 +1732,16 @@ export type TspEvent =
 			id: string;
 			item: string;
 			value: boolean | number | string | readonly string[] | null;
+	  }
+	/** An `el` checkbox or radio flipped by a click (already drawn): its new state and its form's `values`. */
+	| {
+			ev: "change";
+			sf: string;
+			id: string;
+			value: string;
+			checked: boolean;
+			name?: string;
+			values?: TspFormValues;
 	  }
 	/**
 	 * The user finished annotating `image` node `id` (one whose `actions.click` is `"annotate"`; sent only

@@ -362,6 +362,38 @@ describe("imageGenTool catalog routing", () => {
 		expect(await new Bun.Image(fs.readFileSync(result.details!.imagePaths[0]!)).metadata()).toMatchObject(dimensions);
 	});
 
+	it("streams Codex hosted images through an OpenAI Responses proxy carrier and honors size options", async () => {
+		const image = catalogModel("llmproxy", "image-generation", "openai-codex-responses");
+		const carrier = catalogModel("llmproxy", "codex/gpt-6-luna", "openai-responses", "chat");
+		// The ratio-only call keeps undecodable bytes, so their MIME type is the Codex default; an explicit
+		// `image_size` is resampled, which needs a real image.
+		const { run, requests } = imageClient(
+			{ models: [image, carrier], settings: imageRole(image), activeModel: carrier },
+			index =>
+				codexResponse({
+					type: "response.output_item.done",
+					item: imageItem(index === 0 ? PNG_DATA : REAL_PNG_DATA),
+				}),
+		);
+
+		const ratioResult = await run({ subject: "orange circle", aspect_ratio: "16:9" });
+		const sizeResult = await run({ subject: "orange circle", aspect_ratio: "1:1", image_size: "1024x1536" });
+
+		expect(requests.map(request => request.url)).toEqual([
+			"https://llmproxy.example/v1/responses",
+			"https://llmproxy.example/v1/responses",
+		]);
+		expect(requests[0]?.body).toMatchObject({ model: "codex/gpt-6-luna", stream: true, store: false });
+		expect(requests[0]?.body.tools).toMatchObject([{ type: "image_generation", size: "1536x1024" }]);
+		expect(requests[1]?.body.tools).toMatchObject([{ type: "image_generation", size: "1024x1536" }]);
+		expect((requests[0]?.body.tools as object[] | undefined)?.[0]).not.toHaveProperty("model");
+		expect((requests[1]?.body.tools as object[] | undefined)?.[0]).not.toHaveProperty("output_format");
+		expect(ratioResult.content[1]).toMatchObject({ type: "image", data: PNG_DATA, mimeType: "image/png" });
+		expect(sizeResult.content[1]).toMatchObject({ type: "image", mimeType: "image/png" });
+		expect(sizeResult.details?.imageCount).toBe(1);
+		expect(sizeResult.details?.model).toBe("image-generation");
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"rejects a FIFO image input before reading or contacting the provider",
 		async () => {

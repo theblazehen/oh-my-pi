@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- The native backend delivers an `el` checkbox or radio flip as a `control` UI event, and passes an `el` form's `values` with its `action` events.
+
 ### Fixed
 
+- Fixed `el` checkbox and radio clicks from Tern 0.4.4+ being dropped as malformed `change` events.
 - Preserved focused fullscreen editor cursors, terminal graphics, and nested mouse-tracking transitions through the current terminal frame renderer.
 - Fixed inline images staying pinned while scrolling in Kitty-capable Herdr panes by honoring the advertised graphics capability for Unicode placeholders.
 - Fixed transcript images not opening their file: image placeholders and native image nodes now link to the source file or a stored copy ([#15872](https://github.com/can1357/oh-my-pi/pull/15872) by [@H4vC](https://github.com/H4vC))

@@ -251,3 +251,32 @@ describe("models.yml values older files may carry", () => {
 		]);
 	});
 });
+
+describe("models.yml custom image models", () => {
+	test("accepts and preserves a custom image kind and hosted Responses API", () => {
+		const checked = ModelsConfigSchema({
+			providers: {
+				llmproxy: {
+					baseUrl,
+					apiKey: "proxy-key",
+					api: "openai-completions",
+					models: [
+						{
+							id: "image-generation",
+							api: "openai-codex-responses",
+							kind: "image",
+							input: ["text", "image"],
+							supportsTools: false,
+						},
+					],
+				},
+			},
+		});
+		if (checked instanceof OmpErrors) throw new Error(checked.summary);
+		expect(checked.providers?.llmproxy?.models?.[0]).toMatchObject({
+			id: "image-generation",
+			api: "openai-codex-responses",
+			kind: "image",
+		});
+	});
+});
