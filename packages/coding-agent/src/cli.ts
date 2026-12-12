@@ -52,7 +52,9 @@ import {
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	MNEMOPI_STORE_WORKER_ARG,
+	JUDGMENT_CACHE_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
+	SESSION_LEASE_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
 	TRANSCRIPT_INDEX_WORKER_ARG,
 } from "./cli/worker-selectors";
@@ -60,10 +62,12 @@ import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { DAEMON_WORKER_ARG } from "./daemon/protocol";
 import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
+import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { SESSION_HISTORY_WORKER_ARG } from "./session/session-history-worker-protocol";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import type * as SessionLeaseClient from "./session/lease-client";
 import type * as WorkerClient from "./subprocess/worker-client";
 import { captureProgramResumeToken, getProgramResumeToken } from "./utils/program-resume-token";
 
@@ -173,10 +177,12 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestMnemopiEmbedWorker } = await import("./mnemopi/embed-client");
 	const { smokeTestMnemopiStoreWorker } = await import("./mnemopi/bank");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
+	const { smokeTestJudgmentCacheWorker } = await import("./judgment/cache-worker-client");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
-	const { isolateDaemonForSmokeTest, smokeTestDaemon } = await import("./daemon/client");
+	const { isolateDaemonForSmokeTest, probeDaemon, smokeTestDaemon } = await import("./daemon/client");
+	const { smokeTestSessionLeaseWorker }: typeof SessionLeaseClient = require("./session/lease-client");
 	const { smokeTestSubagentWorker } = await import("./thread/subagent-worker");
 	const { smokeTestSessionHistoryWorker } = await import("./session/session-history-worker-client");
 	// Every smoke that reaches the daemon must start this build's own, never the user's live one.
@@ -185,6 +191,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestSyncWorker();
 		await smokeTestSpotlightWorker();
 		await smokeTestStatsActivityWorker();
+		await smokeTestJudgmentCacheWorker();
 		await smokeTestTranscriptIndexWorker();
 
 		const statsServer = await startServer(0);
@@ -208,6 +215,13 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestMnemopiEmbedWorker();
 		await smokeTestMnemopiStoreWorker();
 		await smokeTestDaemon();
+		const leasePeer = await probeDaemon({ strict: true });
+		if (!leasePeer) throw new Error("Session lease worker smoke: isolated daemon did not answer");
+		try {
+			await smokeTestSessionLeaseWorker(leasePeer);
+		} finally {
+			leasePeer.close();
+		}
 		await smokeTestSubagentWorker();
 		await smokeTestSessionHistoryWorker();
 	} finally {
@@ -320,10 +334,23 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await import("./mnemopi/store-worker");
 		return true;
 	}
+	if (arg === JUDGMENT_CACHE_WORKER_ARG) {
+		// Only the selected worker host may load this module: it binds the worker's parent port.
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./judgment/cache-worker");
+		return true;
+	}
 	if (arg === STATS_ACTIVITY_WORKER_ARG) {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./stats/activity-worker");
+		return true;
+	}
+	if (arg === SESSION_LEASE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		require("./session/lease-worker");
 		return true;
 	}
 	if (arg === TRANSCRIPT_INDEX_WORKER_ARG) {
@@ -602,6 +629,8 @@ export async function runCli(argv: string[]): Promise<void> {
 	// top-level evaluation finishes.
 	if (isWorker) {
 		applySubprocessNiceness(workerSelector, Bun.isMainThread, process.env.OMP_SUBPROCESS_NICE);
+		// Worker threads profile themselves when the main thread opens a sampling window (`dev.perfSampling`).
+		if (!Bun.isMainThread) listenForPerfWindows(workerSelector);
 		// Invoke dispatch first so its inbox is installed before asynchronous
 		// process-name setup yields; neither dependency belongs in prepaint.
 		const [dispatched] = await Promise.all([runWorkerEntrypoint(workerSelector), setFullProcessName()]);

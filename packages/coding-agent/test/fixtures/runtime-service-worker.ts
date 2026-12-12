@@ -7,6 +7,7 @@ import {
 	type AsyncJobRun,
 	type AsyncJobRunResult,
 } from "../../src/async/job-manager";
+import { LineJournal, runJobOutputs } from "../../src/async/job-output";
 import { Settings } from "../../src/config/settings";
 import { runEvalWait } from "../../src/eval/handle-bridge";
 import type { JsStatusEvent } from "../../src/eval/js/shared/types";
@@ -129,6 +130,33 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			const lease = leases.shift();
 			if (!lease) throw new Error("no reservation to consume");
 			return registerBody(manager(args[0]), String(args[1]), false, lease);
+		}
+		case "registerOutput": {
+			const jobs = manager(args[0]);
+			const journal = new LineJournal();
+			journal.push("from worker\n");
+			journal.end();
+			return jobs.register(
+				"bash",
+				"child",
+				async ({ jobId }) => {
+					const row = jobs.getJob(jobId)!;
+					row.resultTail = { streamId: 0, uri: `proc://${jobId}/streams/0`, from: 1, lines: ["from worker"] };
+					return "exit 0";
+				},
+				{
+					ownerId: "Sub",
+					origin: "shellChild",
+					holdsRun: false,
+					quietEligible: true,
+					parentJob: { id: String(args[1]), generation: Number(args[2]) },
+					outputs: runJobOutputs(journal, undefined),
+				},
+			);
+		}
+		case "firstLine": {
+			const job = manager(args[0]).getJob(String(args[1]));
+			return (await job?.outputs?.readLines(0, { from: 1, max: 1 }))?.lines;
 		}
 		case "progress":
 			await body(args[0]).report?.(String(args[1]), typeof args[2] === "string" ? args[2] : undefined);

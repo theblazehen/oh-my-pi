@@ -243,7 +243,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 		out: ["Memory stats is not available for the local backend."],
 		setup: t => cfgMemoryBackend.set(t.runtime.settings, "local"),
 	},
-	{ cmd: "/compact", out: ["Compaction complete."] },
+	{ cmd: "/compact", out: ["Compacted."] },
 	{
 		// Print mode maps the `failed` marker to a nonzero exit.
 		cmd: "/compact",
@@ -809,7 +809,7 @@ describe("/move", () => {
 		using target = TempDir.createSync("omp-move-target-");
 		const targetDir = target.path();
 		const originalProjectDir = process.cwd();
-		const { output, runtime, fakeSessionManager } = createRuntime();
+		const { output, runtime, fakeSessionManager, session } = createRuntime();
 		const flush = spyOn(runtime.settings, "flush").mockResolvedValue(undefined);
 		const reloadForCwd = spyOn(runtime.settings, "reloadForCwd");
 		let configNotified = 0;
@@ -821,6 +821,8 @@ describe("/move", () => {
 			expect(reloadForCwd).toHaveBeenCalledWith(targetDir);
 			expect(configNotified).toBe(1);
 			expect(output[0]).toContain(`Moved to ${targetDir}.`);
+			// Nothing happened in the session yet: the model needs no notice.
+			expect(session._sentMessages).toEqual([]);
 			// Bash tools and discovery must run in the new project.
 			expect(getProjectDir()).toBe(path.resolve(targetDir));
 		} finally {

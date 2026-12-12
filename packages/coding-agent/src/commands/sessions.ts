@@ -19,7 +19,7 @@ function pickSession(allSessions: SessionInfo[]): Promise<SessionInfo | null> {
 	KeybindingsManager.create();
 	return selectSession(
 		allSessions,
-		{ title: "Sessions", scopeLabel: false, showCwd: true, allowGlobalScope: false },
+		{ title: "Sessions", scopeLabel: "all projects", showCwd: true },
 		{
 			loadPinnedIds: loadPinnedSessionIds,
 			loadHistoryMatcher: () => {
