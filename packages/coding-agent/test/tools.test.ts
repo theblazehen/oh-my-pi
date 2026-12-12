@@ -1404,14 +1404,10 @@ describe("Coding Agent Tools", () => {
 		it("consumes the exact prepared reservation when execution starts", async () => {
 			const manager = new AsyncJobManager({ onJobComplete: async () => {}, maxRunningJobs: 1 });
 			const tool = new BashTool(
-				createTestToolSession(
-					testDir,
-					Settings.isolated({
-						"bash.autoBackground.enabled": true,
-						"bash.autoBackground.thresholdMs": 60_000,
-					}),
-					{ getSessionId: () => "test-session", asyncJobManager: manager },
-				),
+				createTestToolSession(testDir, Settings.isolated({}), {
+					getSessionId: () => "test-session",
+					asyncJobManager: manager,
+				}),
 			);
 			const lease = tool.prepareSteeringYield({ command: "printf 'reserved\\n'" });
 			if (!lease) throw new Error("expected a steering-yield reservation");
@@ -1450,7 +1446,7 @@ describe("Coding Agent Tools", () => {
 		it("keeps a failed preparation in the foreground after capacity frees", async () => {
 			const manager = new AsyncJobManager({ onJobComplete: async () => {}, maxRunningJobs: 1 });
 			const tool = new BashTool(
-				createTestToolSession(testDir, Settings.isolated({ "bash.autoBackground.enabled": true }), {
+				createTestToolSession(testDir, Settings.isolated({}), {
 					getSessionId: () => "test-session",
 					asyncJobManager: manager,
 				}),
