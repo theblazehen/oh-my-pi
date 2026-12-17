@@ -15,15 +15,18 @@ afterEach(async () => {
 function setup(phases: TodoPhase[] = []) {
 	const dir = TempDir.createSync("omp-todo-");
 	dirs.push(dir);
+	const sessionManager = {
+		appendMessage: vi.fn(),
+		getBranch: () => [],
+		getTodoPhasesSeed: () => undefined,
+		getCwd: () => dir.path(),
+	};
+	const session = { getTodoPhases: () => phases, commitTodoPhases: vi.fn(), sessionManager };
 	const ctx = {
 		agent: { appendMessage: vi.fn() },
-		session: { getTodoPhases: () => phases, commitTodoPhases: vi.fn() },
-		sessionManager: {
-			appendMessage: vi.fn(),
-			getBranch: () => [],
-			getTodoPhasesSeed: () => undefined,
-			getCwd: () => dir.path(),
-		},
+		session,
+		viewSession: session,
+		sessionManager,
 		setTodos: vi.fn(),
 		showError: vi.fn(),
 		showStatus: vi.fn(),

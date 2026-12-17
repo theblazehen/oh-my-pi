@@ -61,6 +61,7 @@ describe("SelectorController.showCopySelector", () => {
 		const ctx = {
 			shell: {
 				focus: vi.fn(),
+				native: () => false,
 				overlays: {
 					show: vi.fn((factory: () => unknown) => {
 						createRoot(factory);

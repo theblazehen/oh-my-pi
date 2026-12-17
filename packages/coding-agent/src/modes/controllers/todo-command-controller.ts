@@ -14,6 +14,7 @@ import {
 	titleCaseWords,
 	tokenize,
 } from "../../slash-commands/helpers/todo";
+import type { AgentViewSession } from "../../session/agent-session-handle";
 import { copyToClipboard } from "../../utils/clipboard";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import type { InteractiveModeContext } from "../types";
@@ -58,12 +59,13 @@ export class TodoCommandController {
 
 	/**
 	 * True latest todo state for the user-facing /todo verbs. Reads from session
-	 * entries or falls back to the active session state.
+	 * entries or falls back to the session's state; `session` defaults to the
+	 * main session the editing verbs commit to.
 	 */
-	#currentPhases(): TodoPhase[] {
+	#currentPhases(session: AgentViewSession = this.ctx.session): TodoPhase[] {
 		return getLatestTodoPhasesFromEntries(
-			this.ctx.sessionManager.getBranch(),
-			this.ctx.sessionManager.getTodoPhasesSeed() ?? this.ctx.session.getTodoPhases(),
+			session.sessionManager.getBranch(),
+			session.sessionManager.getTodoPhasesSeed?.() ?? session.getTodoPhases(),
 		);
 	}
 
@@ -121,8 +123,9 @@ export class TodoCommandController {
 		}
 	}
 
+	/** Bare `/todo`: the viewed session's list (a focused subagent's, else main's). */
 	#showCurrent(): void {
-		const phases = this.#currentPhases();
+		const phases = this.#currentPhases(this.ctx.viewSession);
 		if (phases.length === 0) {
 			this.ctx.showStatus("No todos. Use /todo append <task> to start one.");
 			return;

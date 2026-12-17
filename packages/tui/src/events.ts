@@ -41,8 +41,8 @@ export type UiEvent =
 			readonly item: string;
 			readonly value: boolean | number | string | readonly string[] | null;
 	  }
-	/** An `image` node's annotated picture (Tern's annotator, on Done). */
-	| { readonly type: "change"; readonly key: string; readonly value: TspPicture }
+	/** An `image` node's annotated picture or edited pasted-text content for a paste chip. */
+	| { readonly type: "change"; readonly key: string; readonly value: TspPicture | string }
 	/** An `el` checkbox or radio the user flipped (Tern already draws the flip); mirror it as `checked`. */
 	| {
 			readonly type: "control";
@@ -58,6 +58,8 @@ export type UiEvent =
 	| { readonly type: "undo"; readonly key: string }
 	/** Submit `text` as one prompt through the composer's ordinary submission path. */
 	| { readonly type: "send"; readonly key: string; readonly text: string }
+	/** A key listed in `editor`/`input` node `key`'s `hold` prop (`held`, its name as listed) became held (`on`) or was let go. */
+	| { readonly type: "hold"; readonly key: string; readonly held: string; readonly on: boolean }
 	/** The user moved into `editor`/`input`/`prefs` node `key`: move keyboard focus there or ignore it. */
 	| { readonly type: "focus"; readonly key: string }
 	/** The user edited a `doc` in place: `text` is its full new source. */

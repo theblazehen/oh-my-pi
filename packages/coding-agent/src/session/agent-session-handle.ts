@@ -185,8 +185,13 @@ export interface AgentSessionHandle {
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
-	/** Dispose the session and release its resources. */
-	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
+	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
+	reloadContext(keepCache?: boolean): Promise<boolean>;
+	/**
+	 * Dispose the session and release its resources. `wait` aborts when the caller stops waiting
+	 * (a teardown deadline); a worker-homed session then stops holding its worker for the answer.
+	 */
+	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void>;
 }
 
 /** Session-manager surface the TUI uses on the session it shows (transcript, todo HUD, /btw, image chips). */
@@ -197,6 +202,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getEntries(): SessionEntry[];
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
+	/** Todo state recorded in history kept cold outside memory; absent where the session keeps no cold history. */
+	getTodoPhasesSeed?(): TodoPhase[] | undefined;
 	/** Every journal entry, including history a large session keeps cold outside memory. */
 	getAllEntries(): Promise<SessionEntry[]>;
 	/** Complete root-to-`fromId` path (default: the current leaf), including cold ancestors. */
@@ -434,6 +441,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	getPendingColdCompaction?(): PendingColdCompaction | undefined;
 	/** Cancel any deferred cold-resume or model-switch compaction queued for the next user turn; returns whether one was cleared. */
 	cancelPendingColdCompaction?(): boolean;
+	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
+	spotlightAccessProbe?(): Promise<void> | undefined;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */
