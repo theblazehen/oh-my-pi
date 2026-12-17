@@ -110,7 +110,7 @@ describe("omp sessions command", () => {
 		await expect(command().run()).rejects.toEqual(new CommandExit(0));
 		expect(picker.selectSession).toHaveBeenCalledWith(
 			[expect.objectContaining({ id: "local-session", cwd: sourceCwd }), selected],
-			expect.objectContaining({ title: "Sessions", showCwd: true, allowGlobalScope: false }),
+			expect.objectContaining({ title: "Sessions", showCwd: true, scopeLabel: "all projects" }),
 			expect.objectContaining({
 				loadPinnedIds: expect.any(Function),
 				loadHistoryMatcher: expect.any(Function),
