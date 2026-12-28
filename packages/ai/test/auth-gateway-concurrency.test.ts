@@ -76,6 +76,32 @@ describe("GatewayConcurrencyLimiter", () => {
 		for (let i = 0; i < 5; i++) expect(typeof (await limiter.acquire(unlisted, signal))).toBe("function");
 	});
 
+	it("shares one pool across every model of a provider/* limit, in arrival order", async () => {
+		const limiter = new GatewayConcurrencyLimiter(parseGatewayConcurrencyLimits("stencil/*=2,ratecloud=1"));
+		const signal = new AbortController().signal;
+		const [grok, neon, deepseek] = ["grok", "neon", "deepseek"].map(
+			id => createMockModel({ provider: "stencil", id }).model,
+		);
+		const first = await limiter.acquire(grok!, signal);
+		await limiter.acquire(neon!, signal);
+		const admitted: string[] = [];
+		const third = limiter.acquire(deepseek!, signal).then(r => (admitted.push("deepseek"), r));
+		const fourth = limiter.acquire(grok!, signal).then(r => (admitted.push("grok"), r));
+		expect([...limiter.snapshot().keys()]).toEqual(["stencil/*"]);
+		expect(limiter.snapshot().get("stencil/*")).toMatchObject({ limit: 2, active: 2, waiting: 2 });
+		// Another provider's slots are untouched by the full pool.
+		expect(typeof (await limiter.acquire(model, signal))).toBe("function");
+
+		if (typeof first !== "function") throw new Error("expected slot");
+		first();
+		const thirdRelease = await third;
+		expect(admitted).toEqual(["deepseek"]);
+		if (typeof thirdRelease !== "function") throw new Error("expected slot");
+		thirdRelease();
+		await fourth;
+		expect(admitted).toEqual(["deepseek", "grok"]);
+	});
+
 	it("rejects malformed --concurrency entries", () => {
 		expect(parseGatewayConcurrencyLimits("ratecloud=4, arliai=2")).toEqual(
 			new Map([
@@ -86,6 +112,7 @@ describe("GatewayConcurrencyLimiter", () => {
 		expect(() => parseGatewayConcurrencyLimits("ratecloud=0")).toThrow();
 		expect(() => parseGatewayConcurrencyLimits("ratecloud=1.5")).toThrow();
 		expect(() => parseGatewayConcurrencyLimits("=4")).toThrow();
+		expect(() => parseGatewayConcurrencyLimits("stencil/*=16,stencil=4")).toThrow("both per model and shared");
 	});
 
 	it("accepts --queue-timeout only as whole seconds the open socket survives", () => {

@@ -1,6 +1,6 @@
 /**
- * Per-model admission control for providers that sell a fixed number of
- * concurrent slots (e.g. "4 parallel requests per model").
+ * Admission control for providers that sell a fixed number of concurrent slots
+ * (e.g. "4 parallel requests per model", "16 per workspace").
  *
  * Without it every caller races the provider for a slot and the losers get an
  * immediate 429, which the gateway then reads as a rate limit and blocks the
@@ -9,8 +9,8 @@
  * longer than the queue timeout is shed with the same `max_parallel_requests`
  * 429 LiteLLM uses, which omp clients hand straight to turn-level backoff.
  *
- * Slots are keyed by `provider/model id`: providers that sell slots sell them
- * per model.
+ * A `provider` limit gives each of its models its own slots, keyed by
+ * `provider/model id`. A `provider/*` limit is one pool all its models share.
  */
 import type { Api, Model } from "../types";
 
@@ -53,7 +53,7 @@ interface Pool {
 	readonly waiters: Waiter[];
 }
 
-/** One `provider/model` pool as `GET /v1/concurrency` reports it. */
+/** One `provider/model` or shared `provider/*` pool as `GET /v1/concurrency` reports it. */
 export interface GatewayConcurrencyPoolSnapshot {
 	limit: number;
 	active: number;
@@ -62,9 +62,15 @@ export interface GatewayConcurrencyPoolSnapshot {
 	oldestWaitMs: number;
 }
 
+/** The limit and pool key of a provider's shared slots. */
+function sharedPoolKey(provider: string): string {
+	return `${provider}/*`;
+}
+
 /**
- * Parse `--concurrency` entries: comma-separated `provider=limit` pairs, e.g.
- * `ratecloud=4,arliai=2`. Each limit applies per model of that provider.
+ * Parse `--concurrency` entries: comma-separated `provider=limit` pairs, where
+ * the limit applies per model, or `provider/*=limit`, where all the provider's
+ * models share it, e.g. `ratecloud=4,stencil/*=16`.
  */
 export function parseGatewayConcurrencyLimits(spec: string): Map<string, number> {
 	const limits = new Map<string, number>();
@@ -79,6 +85,11 @@ export function parseGatewayConcurrencyLimits(spec: string): Map<string, number>
 			throw new Error(`Invalid --concurrency entry "${trimmed}": expected provider=<positive integer>`);
 		}
 		limits.set(provider, limit);
+	}
+	for (const provider of limits.keys()) {
+		if (limits.has(sharedPoolKey(provider))) {
+			throw new Error(`--concurrency limits "${provider}" both per model and shared; keep one`);
+		}
 	}
 	return limits;
 }
@@ -99,10 +110,12 @@ export class GatewayConcurrencyLimiter {
 	 * reason the request was turned away.
 	 */
 	acquire(model: Model<Api>, signal: AbortSignal): Promise<GatewaySlotRelease | GatewayAdmissionRejection> {
-		const limit = this.#limits.get(model.provider);
+		const perModel = this.#limits.get(model.provider);
+		const shared = sharedPoolKey(model.provider);
+		const limit = perModel ?? this.#limits.get(shared);
 		if (limit === undefined) return Promise.resolve(noopRelease);
 		if (signal.aborted) return Promise.resolve("aborted");
-		const key = `${model.provider}/${model.id}`;
+		const key = perModel === undefined ? shared : `${model.provider}/${model.id}`;
 		let pool = this.#pools.get(key);
 		if (!pool) {
 			pool = { limit, active: 0, waiters: [] };
@@ -139,12 +152,12 @@ export class GatewayConcurrencyLimiter {
 		return promise;
 	}
 
-	/** Configured slots per model, keyed by provider. */
+	/** Configured slots, keyed by provider (per model) or `provider/*` (shared). */
 	get limits(): ReadonlyMap<string, number> {
 		return this.#limits;
 	}
 
-	/** Pools with requests running or queued, per `provider/model`; idle pools are absent. */
+	/** Pools with requests running or queued, per `provider/model` or `provider/*`; idle pools are absent. */
 	snapshot(now = Date.now()): Map<string, GatewayConcurrencyPoolSnapshot> {
 		const out = new Map<string, GatewayConcurrencyPoolSnapshot>();
 		for (const [key, pool] of this.#pools) {

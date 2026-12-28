@@ -13,7 +13,7 @@
  *   GET  /v1/usage                         → aggregated provider usage (5-min per-credential cache via AuthStorage)
  *   GET  /v1/usage/history                 → recorded usage-limit snapshots (broker history; sinceMs/provider filters)
  *   GET  /v1/usage/clients                 → per-client and per-API-key usage aggregates (broker; sinceMs filter)
- *   GET  /v1/concurrency                   → per-model slot limits, running and queued requests (--concurrency)
+ *   GET  /v1/concurrency                   → slot limits, running and queued requests per model or shared pool (--concurrency)
  *   GET  /v1/credentials/check             → per-credential auth probe (diagnose 401s in a multi-account pool)
  *   GET  /v1/models                        → list known models from the registry
  *   GET  /v1/pi/models                     → the same catalog as pi-native model specs (pi-native clients' rosters)
@@ -323,7 +323,7 @@ function concurrencyShedResponse(formatError: (status: number, type: string, mes
 	const response = formatError(
 		429,
 		"rate_limit_error",
-		"Every concurrent slot for this model stayed busy past the gateway queue timeout",
+		"Every concurrent slot this model may use stayed busy past the gateway queue timeout",
 	);
 	response.headers.set("rate_limit_type", "max_parallel_requests");
 	return response;
@@ -903,7 +903,7 @@ async function handlePiNative(
 
 /**
  * `GET /v1/concurrency` — configured slot limits and, per `provider/model`
- * pool that has requests running or queued, how many hold a slot, how many
+ * (or shared `provider/*`) pool that has requests running or queued, how many hold a slot, how many
  * wait, and how long the oldest has waited. Idle pools are absent.
  */
 function handleConcurrency(opts: AuthGatewayRouteOptions): Response {

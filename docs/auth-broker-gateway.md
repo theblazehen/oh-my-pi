@@ -157,7 +157,7 @@ Extension discovery in `serve`, `login` and `list` is off by default; set `auth.
 ### CLI
 
 ```
-omp auth-gateway serve   [--bind=host:port] [--no-auth] [--trust-proxy-headers] [--models=<file>] [--clients=<file>] [--concurrency=provider=N[,…]] [--queue-timeout=<seconds>] [-e <path>]... [--no-extensions]
+omp auth-gateway serve   [--bind=host:port] [--no-auth] [--trust-proxy-headers] [--models=<file>] [--clients=<file>] [--concurrency=provider[/*]=N[,…]] [--queue-timeout=<seconds>] [-e <path>]... [--no-extensions]
 omp auth-gateway stdio
 omp auth-gateway token   [--regenerate] [--json]
 omp auth-gateway token   --name=<key> [--scope=inference|full] [--regenerate | --revoke] [--json]
@@ -172,6 +172,7 @@ omp auth-gateway check   [--strict] [--json]
 - `token` manages the unnamed operator token file; `--regenerate` requires a running gateway to restart before accepting the replacement. `token --name` and `keys` manage [named API keys](#named-api-keys). `status` checks the local token file, counts named keys, and checks an authenticated broker snapshot; it does not probe the gateway listener.
 - `check` constructs its own broker-backed store and probes the credentials the gateway would use, without calling a running gateway. Without `--strict` it uses provider usage probes. `--strict` additionally tries suitable bundled chat models and can consume quota; providers with no suitable candidate (including pi-native forwarding, Bedrock, Vertex, and Cursor transports) cannot be completion-probed.
 - `serve --models=/etc/omp/gateway-models.yml` explicitly loads an operator-owned file in the normal `models.yml` format. This enables generic providers without adding them to the bundled catalog. Omit `apiKey` from the file and store each provider's key in the broker. Treat the file as trusted configuration: it can override existing endpoints, headers, and credentials. Missing or invalid files fail startup; without the flag, local model config remains ignored. `check --strict` still probes bundled models only; test custom providers through the running gateway.
+- `serve --concurrency='ratecloud=4,stencil/*=16'` caps concurrent chat requests. `provider=N` gives each of the provider's models N slots; `provider/*=N` is one pool of N slots that all its models share. A provider takes one form, not both. Excess requests wait in arrival order for up to `--queue-timeout` seconds (default 120, max 250), then get a `429`. Spotlight, judge, image and other non-chat routes are neither counted nor queued.
 
 ### Named API keys
 
@@ -242,7 +243,7 @@ omp auth-gateway keys                                   # names and scopes, neve
 | `GET`  | `/v1/usage`                | bearer | Aggregate `UsageReport[]` (proxied through `AuthStorage`)                                                                                        |
 | `GET`  | `/v1/usage/history`        | bearer | Recorded usage-limit snapshots (broker history; `sinceMs`/`provider` filters)                                                                    |
 | `GET`  | `/v1/usage/clients`        | bearer | Per-client usage since optional `sinceMs` (broker's summary); named keys appear as `gateway-key:<name>`                                         |
-| `GET`  | `/v1/concurrency`          | bearer | `--concurrency` slot limits and, per model, running and queued requests with the oldest wait                                                     |
+| `GET`  | `/v1/concurrency`          | bearer | `--concurrency` slot limits and, per model or shared `provider/*` pool, running and queued requests with the oldest wait                                                     |
 | `GET`  | `/v1/models`               | bearer | Registry catalog filtered to providers with credentials                                                                                          |
 | `GET`  | `/v1/pi/models`            | bearer | The `/v1/models` catalog as omp model specs (limits, thinking ladder, pricing, side-turn and handoff policy); pi-native clients load their provider rosters from it            |
 | `GET`  | `/v1/credentials/check`    | bearer | Per-credential auth health probe                                                                                                                 |

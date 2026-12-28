@@ -32,7 +32,7 @@ export default class AuthGateway extends Command {
 		}),
 		concurrency: Flags.string({
 			description:
-				"Per-model concurrent request limits for `serve`, as provider=limit pairs (e.g. ratecloud=4,arliai=2); excess requests wait in arrival order",
+				"Concurrent request limits for `serve`, per model as provider=limit or shared by all its models as provider/*=limit (e.g. ratecloud=4,stencil/*=16); excess requests wait in arrival order",
 		}),
 		"queue-timeout": Flags.string({
 			description:
