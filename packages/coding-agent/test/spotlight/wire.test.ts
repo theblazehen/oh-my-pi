@@ -15,7 +15,7 @@ import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/int
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AgentStorageApi } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { createSpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/access";
+import { createSpotlightClient, spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient, spotlightAccess } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { type CalledToolResult, shapeCalledTool } from "@oh-my-pi/pi-coding-agent/spotlight/index";
 import { buildCallContext, callSummary } from "@oh-my-pi/pi-coding-agent/spotlight/context";
@@ -1848,12 +1848,9 @@ describe("spotlight session entry", () => {
 		auth.keys.setConfig("stencil", "gateway-key");
 		const url = "https://gateway.test/v1/spotlight";
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(fakeSpotlight({})));
-		const experiment = startSpotlightExperiment(
-			Settings.isolated({ "spotlight.experiment.enabled": true, "spotlight.url": url }),
-			manager,
-			() => "local",
-			auth,
-		)!;
+		const settings = Settings.isolated({ "spotlight.experiment.enabled": true, "spotlight.url": url });
+		const experiment = startSpotlightExperiment(settings, manager, () => "local", auth)!;
+		expect(spotlightSessionAccess(settings, auth, "local", {})).toBe("unknown");
 		await experiment.client.rank({
 			state: { task: "find files" },
 			source: "search",
@@ -1863,6 +1860,8 @@ describe("spotlight session entry", () => {
 		const [target, init] = fetchSpy.mock.calls[0]!;
 		expect(String(target)).toBe(url);
 		expect(new Headers(init?.headers).get("authorization")).toBe("Bearer gateway-key");
+		// `/compact` lists its `spotlight` mode only on a granted verdict.
+		expect(spotlightSessionAccess(settings, auth, "local", {})).toBe("granted");
 		experiment.client.close();
 		auth.close();
 	});

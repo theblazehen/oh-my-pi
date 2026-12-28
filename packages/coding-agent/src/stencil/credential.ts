@@ -7,11 +7,18 @@ import { ternStencilToken, ternStencilTokenState } from "./tern";
 export type StencilAuthPeek = { status: "present"; token?: string } | { status: "unknown" } | { status: "missing" };
 
 /**
+ * The token {@link StencilCredential.resolve} last read from each store. A config key (`models.yml`) can be a
+ * command, so {@link peekStencilAuth} cannot read it itself.
+ */
+const resolvedTokens = new WeakMap<AuthStorage, string>();
+
+/**
  * Synchronously inspect whether Stencil auth exists (`STENCIL_API_KEY`, an
  * active `stencil` credential in `authStorage`, or a Tern pane token).
  *
  * Returns `token` when synchronously readable so callers can check per-account
- * Spotlight denials without hitting the network.
+ * Spotlight verdicts without hitting the network. A config key's is readable
+ * once a {@link StencilCredential} on the same store has resolved it.
  */
 export function peekStencilAuth(
 	authStorage?: AuthStorage,
@@ -22,6 +29,9 @@ export function peekStencilAuth(
 	if (authStorage) {
 		const source = authStorage.keys.source(STREAM_AUTH_PROVIDER);
 		if (source) {
+			if (source.kind !== "oauth" && source.kind !== "api_key") {
+				return { status: "present", token: resolvedTokens.get(authStorage) };
+			}
 			const cred = authStorage.credentials.get(STREAM_AUTH_PROVIDER);
 			const token = cred?.type === "oauth" ? cred.access : cred?.type === "api_key" ? cred.key : undefined;
 			return { status: "present", token };
@@ -72,7 +82,9 @@ export class StencilCredential {
 			}
 		}
 		const token = (await storage.keys.get(STREAM_AUTH_PROVIDER))?.trim();
-		return token || (await ternStencilToken());
+		if (!token) return ternStencilToken();
+		resolvedTokens.set(storage, token);
+		return token;
 	}
 
 	/** Human guidance for a missing credential. */
