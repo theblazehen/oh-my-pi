@@ -1,8 +1,10 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import type { Settings } from "../config/settings";
+import type { AuthStorage } from "../session/auth-storage";
 import type { CustomEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
+import { StencilCredential } from "../stencil/credential";
 import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
 import intentGuidance from "../prompts/spotlight/intent-guidance.md" with { type: "text" };
 import { createSpotlightClient, spotlightAllowed } from "./access";
@@ -199,16 +201,19 @@ export class SpotlightExperiment implements SpotlightSession {
 
 /**
  * Starts the experiment for a session when `spotlight.experiment.enabled` and journals the `spotlight:session` entry.
+ * Rankings use the Stencil credential of `authStorage`, the session's own store, so a `models.yml` key counts.
  */
 export function startSpotlightExperiment(
 	settings: Settings,
 	sessionManager: SessionManager,
 	getSessionProvider?: () => string | undefined,
+	authStorage?: AuthStorage,
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
 	const client = createSpotlightClient(settings, {
 		sessionProvider: getSessionProvider,
 		sessionId: () => sessionManager.getSessionId(),
+		credential: authStorage && new StencilCredential(authStorage),
 	});
 	const experiment = new SpotlightExperiment(client, cfgSpotlightThinking.get(settings), sessionManager, {
 		holdout: cfgSpotlightExperimentHoldout.get(settings),

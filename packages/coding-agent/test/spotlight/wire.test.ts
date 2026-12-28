@@ -38,6 +38,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { CLIENT_IDENTITY, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
 
 const tmpDirs: string[] = [];
@@ -1840,6 +1841,30 @@ describe("spotlight session entry", () => {
 		).rejects.toThrow("disabled by model policy");
 		expect(fetchSpy).not.toHaveBeenCalled();
 		experiment!.client.close();
+	});
+	it("ranks through a gateway with the session's models.yml Stencil key", async () => {
+		const manager = SessionManager.inMemory(await tmpDir());
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setConfig("stencil", "gateway-key");
+		const url = "https://gateway.test/v1/spotlight";
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(fakeSpotlight({})));
+		const experiment = startSpotlightExperiment(
+			Settings.isolated({ "spotlight.experiment.enabled": true, "spotlight.url": url }),
+			manager,
+			() => "local",
+			auth,
+		)!;
+		await experiment.client.rank({
+			state: { task: "find files" },
+			source: "search",
+			items: ["one"],
+			questions: { q: "relevant?" },
+		});
+		const [target, init] = fetchSpy.mock.calls[0]!;
+		expect(String(target)).toBe(url);
+		expect(new Headers(init?.headers).get("authorization")).toBe("Bearer gateway-key");
+		experiment.client.close();
+		auth.close();
 	});
 	it("journals the session entry on a session change only when the journal's last one differs", async () => {
 		const manager = SessionManager.inMemory(await tmpDir());
