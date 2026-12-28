@@ -37,6 +37,7 @@ import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-ca
 import { type PiNativeModelsResponse, toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
+import { STENCIL_SPEED_HEADER } from "@oh-my-pi/pi-wire";
 import * as AIError from "../error";
 import { classifyGatewayError } from "../error/gateway";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
@@ -50,6 +51,8 @@ import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
+import { appendRetryAfterHint, extractProviderRetryHint, getHeadersFromError } from "../utils/retry-after";
+import { TUNNEL_SUBPROTOCOL } from "../providers/delta-tunnel-frame";
 import { applyCallerTrust } from "./caller-options";
 import { type AuthGatewayClientScope, AuthGatewayClientTable } from "./clients";
 import {
@@ -76,6 +79,7 @@ import {
 	resolveClientIdentity,
 	withCors,
 } from "./http";
+import { responseFormatUnsupported, structuredResponseFormat, withResponseFormat } from "./response-format";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
@@ -83,9 +87,11 @@ import { handleSpeech } from "./routes/speech";
 import { handleSpotlight } from "./routes/spotlight";
 import { handleSystemOne } from "./routes/systemone";
 import { handleTranscriptions } from "./routes/transcriptions";
+import { AuthGatewayTunnel, AuthGatewayTunnelSocket } from "./tunnel";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
 import { type AuthGatewaySessionStateLease, AuthGatewaySessionStateStore } from "./session-state";
 import type {
+	AuthGatewayApiKey,
 	AuthGatewayServerHandle,
 	AuthGatewayFormatModule as FormatModule,
 	AuthGatewayParsedRequest as ParsedFormatRequest,
@@ -200,28 +206,6 @@ function normalizeGatewayThinking(model: Model<Api>, options: SimpleStreamOption
 	}
 }
 
-/**
- * The client's `response_format` when it asks for structured output
- * (`json_object` / `json_schema`), or `undefined` when absent or `{type:"text"}`
- * (the default every API already serves).
- */
-function structuredResponseFormat(responseFormat: unknown): unknown {
-	if (responseFormat === undefined) return undefined;
-	if (typeof responseFormat === "object" && responseFormat !== null && "type" in responseFormat) {
-		if (responseFormat.type === "text") return undefined;
-	}
-	return responseFormat;
-}
-
-/**
- * Structured output is forwarded only to Chat Completions upstreams, which take
- * `response_format` verbatim. Any other wire would return unconstrained text as
- * a 200, so the request is rejected and the caller can fall back on purpose.
- */
-function responseFormatUnsupported(model: Model<Api>): string {
-	return `response_format (structured output) is not supported by ${model.provider}/${model.id} (${model.api}); put the schema in the prompt or force a tool call instead`;
-}
-
 function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, signal: AbortSignal): SimpleStreamOptions {
 	const opts: SimpleStreamOptions = { signal, cursorExternalToolExecutor: true };
 	const { options } = parsed;
@@ -293,14 +277,13 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	}
 	const responseFormat = structuredResponseFormat(options.responseFormat);
 	if (responseFormat !== undefined) {
-		// The route already rejected non-Chat-Completions models; a provider
-		// shim can still re-route the wire (Kimi / Cloudflare to Anthropic), so
-		// check the model the payload is actually built for.
+		// The route already rejected models whose API has no structured output; a
+		// provider shim can still re-route the wire (Kimi / Cloudflare to
+		// Anthropic), so check the model the payload is actually built for.
 		opts.onPayload = (payload, payloadModel = model) => {
-			if (payloadModel.api !== "openai-completions") {
-				throw new AIError.ValidationError(responseFormatUnsupported(payloadModel));
-			}
-			return { ...(payload as Record<string, unknown>), response_format: responseFormat };
+			const replacement = withResponseFormat(payloadModel.api, payload, responseFormat);
+			if (!replacement) throw new AIError.ValidationError(responseFormatUnsupported(payloadModel));
+			return replacement;
 		};
 	}
 	// Fields that don't yet have a matching pi-ai `SimpleStreamOptions` slot.
@@ -404,6 +387,8 @@ interface GatewayTurn {
 	stream: boolean;
 	modelId: string;
 	apiKey: ResolvedApiKey;
+	/** When the last rotation left the turn no free account, the epoch ms the first other one it may use unblocks. */
+	siblingRetryAtMs: () => number | undefined;
 	lease: AuthGatewaySessionStateLease;
 	controller: AbortController;
 	requestId: string;
@@ -448,6 +433,30 @@ async function acquireGatewaySlot(
 		return concurrencyShedResponse(errorResponse);
 	}
 	return { queueWaitMs, admittedAt: performance.now(), release: admission };
+}
+
+/**
+ * A failed turn in its wire's envelope. A 429 whose provider said when to retry, in `message` or in
+ * the headers of the thrown `error`, repeats that wait as `Retry-After`, or the time until another
+ * account the turn may use unblocks when that is sooner.
+ */
+function turnErrorResponse(
+	turn: GatewayTurn,
+	status: number,
+	type: string,
+	message: string,
+	error?: unknown,
+): Response {
+	const response = turn.wire.errorResponse(status, type, message);
+	if (status === 429) {
+		const detail = appendRetryAfterHint(message, getHeadersFromError(error));
+		const providerWaitMs = extractProviderRetryHint(turn.model.provider, detail, turn.model.baseUrl) ?? 0;
+		const siblingWaitMs = (turn.siblingRetryAtMs() ?? Number.POSITIVE_INFINITY) - Date.now();
+		const seconds = Math.ceil(Math.min(providerWaitMs, siblingWaitMs) / 1000);
+		// Provider text can name any number; `Retry-After` only takes decimal digits.
+		if (seconds > 0 && Number.isSafeInteger(seconds)) response.headers.set("Retry-After", String(seconds));
+	}
+	return response;
 }
 
 /**
@@ -498,7 +507,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 					return wire.errorResponse(499, "request_aborted", errorMessage);
 				}
 				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return wire.errorResponse(classified.status, classified.type, errorMessage);
+				return turnErrorResponse(turn, classified.status, classified.type, errorMessage);
 			}
 			return json(
 				200,
@@ -509,7 +518,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			if (controller.signal.aborted) return aborted();
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway non-streaming aborted", { format: wire.label, error: classified.message, peer });
-			return wire.errorResponse(classified.status, classified.type, classified.message);
+			return turnErrorResponse(turn, classified.status, classified.type, classified.message, error);
 		} finally {
 			// Every non-streaming outcome — answered, upstream error, thrown,
 			// client gone — is done with the provider state here.
@@ -616,14 +625,28 @@ async function handleFormatEndpoint(
 	let parsed: ParsedFormatRequest;
 	try {
 		parsed = route.module.parseRequest(body, req.headers);
-		if (route.module === openaiChat) openaiChat.adoptReplayedGeminiSignatures(parsed.context, model);
+		if (route.module === openaiChat) openaiChat.adoptReplayedOpaqueReasoning(parsed.context, model);
 	} catch (error) {
 		if (controller.signal.aborted) return clientClosedResponse(route);
 		const message = error instanceof Error ? error.message : String(error);
 		return route.module.formatError(400, "invalid_request_error", message);
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
-	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
+	if (model.provider === "stencil") {
+		// Native body fields never opt a caller into a paid Cloud route. Like a pi-native
+		// serviceTier option, only an unscoped gateway credential can select it.
+		const speed = req.headers.get(STENCIL_SPEED_HEADER);
+		const tier = speed === "fast" ? "priority" : speed === "ultrafast" ? "ultrafast" : undefined;
+		if (speed !== null && bootOpts.client !== undefined) {
+			return route.module.formatError(403, "permission_error", "This client cannot select a Stencil speed");
+		}
+		if (speed !== null && (!tier || !model.serviceTiers?.includes(tier))) {
+			return route.module.formatError(400, "invalid_request_error", "Unsupported Stencil speed for this model");
+		}
+		parsed.options.serviceTier = tier;
+	}
+	const responseFormat = structuredResponseFormat(parsed.options.responseFormat);
+	if (responseFormat !== undefined && !withResponseFormat(model.api, {}, responseFormat)) {
 		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
 	}
 
@@ -697,6 +720,7 @@ async function handleFormatEndpoint(
 		client: bootOpts.client?.name,
 	});
 	streamOpts.providerSessionState = lease.states;
+	let siblingRetryAtMs: number | undefined;
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
 		bootOpts,
 		model,
@@ -706,6 +730,9 @@ async function handleFormatEndpoint(
 		route.label,
 		peer,
 		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
+		retryAtMs => {
+			siblingRetryAtMs = retryAtMs;
+		},
 	);
 
 	return runGatewayTurn({
@@ -717,6 +744,7 @@ async function handleFormatEndpoint(
 		stream: parsed.stream,
 		modelId: parsed.modelId,
 		apiKey,
+		siblingRetryAtMs: () => siblingRetryAtMs,
 		lease,
 		controller,
 		requestId,
@@ -821,6 +849,7 @@ async function handlePiNative(
 	};
 	normalizeGatewayThinking(model, streamOpts);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
+	let siblingRetryAtMs: number | undefined;
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
 		bootOpts,
 		model,
@@ -830,6 +859,9 @@ async function handlePiNative(
 		"pi-native",
 		peer,
 		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
+		retryAtMs => {
+			siblingRetryAtMs = retryAtMs;
+		},
 	);
 	if (model.compat && "supportsSamplingParams" in model.compat && model.compat.supportsSamplingParams === false) {
 		delete streamOpts.temperature;
@@ -853,6 +885,7 @@ async function handlePiNative(
 		stream: parsed.stream,
 		modelId: parsed.modelId,
 		apiKey,
+		siblingRetryAtMs: () => siblingRetryAtMs,
 		lease,
 		controller,
 		requestId,
@@ -990,7 +1023,8 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 			owned_by: model.provider,
 			api: model.api,
 			display_name: model.name,
-			input_modalities: model.input,
+			// The gateway's chat parsers take no video.
+			input_modalities: model.input.filter(modality => modality !== "video"),
 		};
 		if (modelKind(model) !== "chat") row.kind = modelKind(model);
 		if (model.contextWindow != null) row.context_length = model.contextWindow;
@@ -1013,6 +1047,7 @@ const VIDEO_JOB_PATH = /^\/v1\/videos\/([^/]+)(\/content)?$/;
 // Only exact static routes are safe to include in unauthorized request logs.
 // Dynamic video IDs and unknown paths may carry credentials.
 const LOGGABLE_PATHS: Record<string, true> = {
+	"/v1/tunnel": true,
 	"/v1/usage": true,
 	"/v1/usage/history": true,
 	"/v1/usage/clients": true,
@@ -1044,6 +1079,8 @@ const INFERENCE_SCOPE_PATHS: Record<string, true> = {
 	"/v1/chat/completions": true,
 	"/v1/messages": true,
 	"/v1/responses": true,
+	// The tunnel only carries the format routes and `/v1/pi/stream`, all listed here.
+	"/v1/tunnel": true,
 	"/v1/pi/stream": true,
 	"/v1/systemone": true,
 	"/alpha/decisions": true,
@@ -1059,6 +1096,20 @@ const INFERENCE_SCOPE_PATHS: Record<string, true> = {
 	"/v1/models": true,
 	"/v1/pi/models": true,
 };
+
+/**
+ * Upgrade headers a tunnel socket's virtual requests carry, as the caller's HTTP requests would;
+ * `x-omp-*` keeps a pi-native client's usage attribution (`resolveClientIdentity` in `http.ts`).
+ */
+const TUNNEL_CALLER_HEADERS = [
+	"authorization",
+	"x-api-key",
+	"user-agent",
+	"x-stencil-client",
+	"x-omp-install-id",
+	"x-omp-hostname",
+	"x-omp-app",
+];
 
 /** Only static routes reach logs verbatim; dynamic or unknown paths may carry caller-supplied secrets. */
 function loggablePath(pathname: string): string {
@@ -1191,9 +1242,8 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 				return await handleRerank(opts, req, peer);
 			}
 
-			// Stencil Spotlight ranking: no catalog model, forwarded to Stencil Cloud
-			// under the gateway's stencil.so credential.
-			if (req.method === "POST" && pathname === "/v1/spotlight") {
+			// Spotlight ranking and access checks use the gateway's Stencil Cloud credential.
+			if (pathname === "/v1/spotlight" && (req.method === "POST" || req.method === "GET")) {
 				return await handleSpotlight(opts, req, peer);
 			}
 
@@ -1244,11 +1294,19 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	let requireBearer = tokens.size > 0 || opts.clients !== undefined;
 	const version = opts.version;
 	const router = createAuthGatewayRouter(opts);
+	const tunnel = new AuthGatewayTunnel(router.route, [...Object.keys(FORMAT_ROUTES), "/v1/pi/stream"], opts.tunnel);
+	const admitCredential = (req: Request, keys: readonly AuthGatewayApiKey[]): GatewayAdmission | undefined =>
+		tokens.size > 0 || keys.length > 0
+			? admitGatewayRequest(req, tokens, keys)
+			: requireBearer
+				? undefined
+				: { scope: "full" };
 
-	const server = Bun.serve({
+	const server = Bun.serve<AuthGatewayTunnelSocket>({
 		hostname: bind.hostname,
 		port: bind.port,
-		fetch: async (req, server): Promise<Response> => {
+		websocket: tunnel.websocket,
+		fetch: async (req, server): Promise<Response | undefined> => {
 			const url = new URL(req.url);
 			const pathname = url.pathname;
 			const socketPeer = server.requestIP(req)?.address ?? "unknown";
@@ -1264,12 +1322,7 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			// Gateway tokens and named API keys first (Bearer or x-api-key); a scoped
 			// client's bearer only when neither matched.
 			const keys = apiKeys?.() ?? [];
-			let admission: GatewayAdmission | undefined =
-				tokens.size > 0 || keys.length > 0
-					? admitGatewayRequest(req, tokens, keys)
-					: requireBearer
-						? undefined
-						: { scope: "full" };
+			let admission = admitCredential(req, keys);
 			let client: AuthGatewayClientScope | undefined;
 			let misplaceable: ReadonlySet<string> = tokens;
 			if (!admission && requireBearer) {
@@ -1301,6 +1354,36 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			}
 			if (admission.apiKeyName !== undefined) bindAdmittedApiKey(req, admission.apiKeyName);
 			const peer = resolvePeer(req, socketPeer, opts.trustProxyHeaders);
+			// The delta tunnel: every REQ on the socket is routed below as if it had been POSTed.
+			if (req.method === "GET" && pathname === "/v1/tunnel") {
+				if (!AuthGatewayTunnel.accepts(req)) {
+					return withCors(json(426, { error: `WebSocket upgrade to ${TUNNEL_SUBPROTOCOL} required` }), req);
+				}
+				const bearer = readBearerToken(req);
+				const headers: Record<string, string> = {};
+				for (const name of TUNNEL_CALLER_HEADERS) {
+					const value = req.headers.get(name);
+					if (value !== null) headers[name] = value;
+				}
+				const caller = new Request(url.origin, { headers });
+				const socket = new AuthGatewayTunnelSocket({
+					peer,
+					origin: url.origin,
+					headers,
+					// Checked again each turn, as each HTTP request is: a client or API key removed mid-socket is refused next turn.
+					admit: () => {
+						const current = admitCredential(caller, apiKeys?.() ?? []);
+						if (current) return { apiKeyName: current.apiKeyName, release: () => {} };
+						const bearerClient = bearer === undefined ? undefined : clients.authenticate(bearer);
+						return bearerClient && { client: bearerClient, release: bearerClient.retain() };
+					},
+				});
+				const upgraded = server.upgrade(req, {
+					data: socket,
+					headers: { "Sec-WebSocket-Protocol": TUNNEL_SUBPROTOCOL },
+				});
+				return upgraded ? undefined : withCors(json(400, { error: "WebSocket upgrade failed" }), req);
+			}
 			if (!client) return withCors(await router.route(req, peer), req);
 			// Taken in the tick `authenticate` ran, so a reload cannot lift the restriction first.
 			const release = client.retain();
@@ -1322,6 +1405,7 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 		port: boundPort,
 		hostname: boundHost,
 		close: async () => {
+			tunnel.close();
 			server.stop(true);
 			// Drain after the listener is down: the retained provider states own
 			// sockets and timers (Codex WebSockets, GitLab Duo workflows), so the

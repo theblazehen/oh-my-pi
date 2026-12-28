@@ -30,6 +30,7 @@ import {
 	completeSimple,
 	type Model,
 	type OAuthRequestIdentity,
+	oauthAccountKey,
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient, openAuthCredentialStore, type SnapshotResponse } from "@oh-my-pi/pi-ai/auth-broker";
 import {
@@ -48,13 +49,15 @@ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { type GeneratedProvider, getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
-import { getConfigRootDir, getModelDbPath, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, getModelDbPath, getProjectDir, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
-import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
+import { dropRegistrations } from "../config/provider-trial";
+import { cfgAuthGatewayExtensions, cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
+import { loadCliExtensionProviders } from "../sdk";
 import {
 	type AuthBrokerClientConfig,
 	applyUnpausedProviders,
@@ -69,14 +72,16 @@ import {
 	writeGatewayApiKeys,
 } from "./auth-gateway-keys";
 import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
+import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
 import { untilShutdownSignal } from "./shutdown-signal";
-import { generateToken, printTokenFile, readTokenFile, writeTokenFile } from "./token-file";
+import { ensureTokenFile, generateToken, printTokenFile, readTokenFile } from "./token-file";
 
 export type AuthGatewayAction = "serve" | "stdio" | "token" | "keys" | "status" | "check";
 
 export interface AuthGatewayCommandArgs {
 	action: AuthGatewayAction;
-	flags: {
+	/** `serve` also takes the extension flags. */
+	flags: AuthServiceExtensionFlags & {
 		json?: boolean;
 		bind?: string;
 		/** `serve`: explicitly trusted models.yml; absent leaves local model overrides disabled. */
@@ -119,43 +124,6 @@ const ACTIONS: readonly AuthGatewayAction[] = ["serve", "stdio", "token", "keys"
 
 function getTokenFilePath(): string {
 	return path.join(getConfigRootDir(), "auth-gateway.token");
-}
-
-/**
- * Atomically create the token file, refusing to clobber an existing one.
- * Returns `true` on success, `false` when the file already existed (so the
- * caller re-reads it instead of racing another concurrent `ensureToken`).
- */
-async function createTokenExclusive(token: string): Promise<boolean> {
-	const file = getTokenFilePath();
-	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-	try {
-		// `wx` = O_CREAT | O_EXCL — fails with EEXIST if the file is already there.
-		await fs.writeFile(file, token, { flag: "wx", mode: 0o600 });
-	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
-		throw err;
-	}
-	try {
-		await fs.chmod(file, 0o600);
-	} catch {
-		// Best-effort (e.g. Windows).
-	}
-	return true;
-}
-
-async function ensureToken(): Promise<string> {
-	const existing = await readTokenFile(getTokenFilePath());
-	if (existing) return existing;
-	const token = generateToken();
-	if (await createTokenExclusive(token)) return token;
-	// Another concurrent invocation won the create race; read what they wrote.
-	const fromRace = await readTokenFile(getTokenFilePath());
-	if (fromRace) return fromRace;
-	// File existed-then-disappeared between EEXIST and read; last resort, write
-	// our generated token unconditionally so callers don't see an empty string.
-	await writeTokenFile(getTokenFilePath(), token);
-	return token;
 }
 
 function createBrokerClient(brokerConfig: AuthBrokerClientConfig): AuthBrokerClient {
@@ -257,6 +225,24 @@ export function createAuthGatewayClientsReloader(
 	};
 }
 
+/**
+ * Registers the providers of installed extensions (and `--extension` files) as in a session: they are the provider
+ * itself, not an override, and their logins live in the broker like any other. The catalog rebuild discovers their
+ * models.
+ */
+export async function loadGatewayExtensionProviders(
+	registry: ModelRegistry,
+	settings: Settings,
+	flags: AuthServiceExtensionFlags,
+): Promise<void> {
+	const allowDiscovery = cfgAuthGatewayExtensions.get(settings);
+	if ((!allowDiscovery || flags.noExtensions) && !flags.extensions?.length) return;
+	await loadCliExtensionProviders(registry, settings, getProjectDir(), {
+		...authServiceExtensionDiscovery(flags, allowDiscovery),
+		discoverModels: false,
+	});
+}
+
 /** Every registry model of a kind the gateway can route, bundled catalog order within each kind. */
 export function gatewayRoutableModels(registry: ModelRegistry): Model<Api>[] {
 	const models: Model<Api>[] = [];
@@ -275,6 +261,22 @@ export function gatewayRoutableProviders(storage: AuthStorage, settings: Setting
 		if (!disabled.has(entry.provider)) providers.add(entry.provider);
 	}
 	return providers;
+}
+
+/**
+ * Row id and account identity of the logins behind {@link gatewayRoutableProviders}. A rotated token changes neither, so
+ * the set changes only when an account comes, goes or replaces another under the same lent key. The identity key alone
+ * can be just the email, which several accounts share, so the account key that discovery uses is part of it.
+ */
+function gatewayAccounts(storage: AuthStorage, settings: Settings): Set<string> {
+	const disabled = new Set(cfgDisabledProviders.get(settings));
+	const accounts = new Set<string>();
+	for (const entry of storage.credentials.snapshot().credentials) {
+		if (disabled.has(entry.provider)) continue;
+		const accountKey = entry.credential.type === "oauth" ? oauthAccountKey(entry.credential) : undefined;
+		accounts.add(`${entry.id} ${entry.identityKey} ${accountKey}`);
+	}
+	return accounts;
 }
 
 /**
@@ -412,7 +414,10 @@ export function createSerializedRebuilder(run: (force: boolean) => Promise<void>
 	return rebuild;
 }
 
-/** Only an explicitly supplied operator config may override gateway routing. */
+/**
+ * The registry `serve` routes through. Without `modelsPath` the host's `models.yml` stays out of the picture:
+ * only an explicitly supplied operator config may override gateway routing.
+ */
 export async function createGatewayModelRegistry(
 	storage: AuthStorage,
 	settings: Settings,
@@ -447,7 +452,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		throw new Error("--queue-timeout only applies with --concurrency");
 	}
 	const queueTimeoutMs = flags.queueTimeout === undefined ? undefined : parseGatewayQueueTimeout(flags.queueTimeout);
-	const gatewayToken = flags.noAuth ? null : await ensureToken();
+	const gatewayToken = flags.noAuth ? null : await ensureTokenFile(getTokenFilePath());
 	const apiKeysFile = getGatewayApiKeysFilePath();
 	let apiKeys: readonly AuthGatewayApiKey[] = flags.noAuth ? [] : await readGatewayApiKeys(apiKeysFile);
 	// Read before touching the broker, so a bad file fails the command at once.
@@ -476,12 +481,15 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// compiled snapshot. By default the host's `models.yml` stays out of the
 	// picture: client-side provider overrides must never route a broker-backed
 	// gateway or shadow broker credentials. `--models` explicitly opts into an
-	// operator-owned provider/routing configuration. `settings` carries
-	// `disabledProviders`, so discovery skips disabled providers too.
-	const registry = await createGatewayModelRegistry(storage, settings, flags.models);
+	// operator-owned provider/routing configuration. Format handlers ask
+	// `resolveModel` to translate a client-requested `model` field into a pi-ai
+	// `Model<Api>` before dispatch; `listModels` powers `/v1/models`. `settings`
+	// carries `disabledProviders`, so discovery skips disabled providers too.
+	let registry = await createGatewayModelRegistry(storage, settings, flags.models);
 	// Read through the broker for routes a broker-backed store keeps no history for.
 	const brokerClient = createBrokerClient(brokerConfig);
 	let index = indexModelsByRequestId([], new Set());
+	let discoveredAccounts: Set<string> | undefined;
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force
 	// `online` discovery: an account added to or removed from an
@@ -490,6 +498,9 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// default `online-if-uncached` pass would skip the fetch and miss the change
 	// for up to a cache TTL. Periodic rebuilds stay cached.
 	const rebuildCatalog = createSerializedRebuilder(async force => {
+		// Before the refresh, so a failed one waits for the next change or periodic pass. A periodic pass records nothing:
+		// it may reuse cached models, so a login that came or went before it still needs the forced one.
+		if (force || !discoveredAccounts) discoveredAccounts = gatewayAccounts(storage, settings);
 		await registry.refresh(force ? "online" : "online-if-uncached");
 		index = indexModelsByRequestId(
 			gatewayRoutableModels(registry),
@@ -497,7 +508,23 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 			cfgModelProviderOrder.get(settings),
 		);
 	});
-	await rebuildCatalog();
+	try {
+		await loadGatewayExtensionProviders(registry, settings, flags);
+		await rebuildCatalog();
+	} catch (error) {
+		// Each extension provider passed its trial, which holds no login. One can still break on the broker's logins, while
+		// it registers or on the models cached or listed for them.
+		const registrations = Array.from(registry.runtimeProviderSources, ([name, sourceId]) => ({ name, sourceId }));
+		if (registrations.length === 0) throw error;
+		logger.warn("auth-gateway cannot build its catalog with the extension providers; serving without them", {
+			providers: registrations.map(({ name, sourceId }) => `${name} (${sourceId})`),
+			error: String(error),
+		});
+		registry.dispose();
+		dropRegistrations(registrations, storage);
+		registry = await createGatewayModelRegistry(storage, settings, flags.models);
+		await rebuildCatalog();
+	}
 
 	const handle = startAuthGateway({
 		storage,
@@ -552,7 +579,11 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	const credentialSync = setInterval(() => {
 		void (async () => {
 			try {
-				if (await storage.credentials.poll()) await rebuildCatalog(true);
+				const changed = await storage.credentials.poll();
+				// The poll does not see a login that an extension's credential source lends or withdraws.
+				if (changed || !Bun.deepEquals(gatewayAccounts(storage, settings), discoveredAccounts)) {
+					await rebuildCatalog(true);
+				}
 			} catch (error) {
 				logger.warn("auth-gateway credential sync failed", {
 					error: error instanceof Error ? error.message : String(error),
@@ -635,7 +666,7 @@ async function runToken(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	if (flags.revoke) {
 		throw new Error("`--revoke` needs `--name <key>`; the unnamed gateway token can only be regenerated");
 	}
-	await printTokenFile(getTokenFilePath(), ensureToken, flags);
+	await printTokenFile(getTokenFilePath(), flags);
 }
 
 /**
@@ -913,6 +944,7 @@ async function probeOneModel(
 			oauthIdentity,
 			maxTokens: 32,
 			signal: attemptSignal,
+			oneOff: true,
 		},
 	);
 	const latencyMs = Date.now() - start;
@@ -942,15 +974,7 @@ export function createStrictCompletionProbe(): CompletionProbe {
 			return { ok: null, reason: `no bearer-compatible probe model bundled for provider ${input.provider}` };
 		}
 		const apiKey = composeProbeApiKey(input.provider, input.credential);
-		const oauthIdentity =
-			input.credential.type === "oauth"
-				? {
-						accountId: input.credential.accountId,
-						orgId: input.credential.orgId,
-						region: input.credential.region,
-						inferenceRegion: input.credential.inferenceRegion,
-					}
-				: undefined;
+		const oauthIdentity = input.credential.type === "oauth" ? { accountId: input.credential.accountId } : undefined;
 		let lastFailure: CredentialCompletionResult | undefined;
 		for (const model of candidates) {
 			if (input.signal.aborted) {

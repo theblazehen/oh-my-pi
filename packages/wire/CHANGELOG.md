@@ -5,6 +5,24 @@
 ### Added
 
 - Added Tern Surface Protocol types for `el` `input` checkbox/radio props, `el` form `values` on `action` events, and `el` checkbox/radio `change` events.
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Added the `strike` span token to apply strikethrough without changing the text color. Use `del` to apply both strikethrough and the deletion color.
+
+## [19.8.7] - 2026-12-21
+
+### Added
+
+- Added `TspMarkdownProps.links` so applications using Tern’s `links` feature can specify which URL schemes they handle themselves ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias)).
+
+## [19.8.0] - 2026-12-17
+
+### Breaking Changes
+
+- Removed `DEFAULT_SPOTLIGHT_URL`. The Spotlight endpoint is now derived from `STENCIL_CLOUD_URL`.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
