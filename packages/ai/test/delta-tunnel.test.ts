@@ -1923,7 +1923,14 @@ describeTunnel("auth-gateway tunnel route", () => {
 	});
 
 	it("records tunneled turns against the named API key and refuses the key once it is revoked mid-socket", async () => {
-		const upstreamSse = await chatSse("hi").text();
+		const usage = { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 };
+		const upstreamSse = [
+			{ id: "c1", choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] },
+			{ id: "c1", choices: [], usage },
+		]
+			.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`)
+			.concat("data: [DONE]\n\n")
+			.join("");
 		let apiKeys: AuthGatewayApiKey[] = [{ name: "laptop", token: "laptop-key", scope: "inference" }];
 		const gateway = await startGateway({
 			apiKeys: () => apiKeys,
@@ -1957,7 +1964,7 @@ describeTunnel("auth-gateway tunnel route", () => {
 		expect(observed).toEqual(["gateway-key:laptop"]);
 
 		apiKeys = [];
-		expect((await send()).status).toBe(401);
+		await expect(send()).rejects.toThrow("websocket closed (4001)");
 		expect(gateway.calls.length).toBe(1);
 	});
 

@@ -135,21 +135,22 @@ describe("task per-item blocking split", () => {
 		expect(manager.getAllJobs()).toHaveLength(0);
 	});
 
-	it("reports a tool error when the job limit prevents every task from starting", async () => {
+	it("reports a tool error when no task could be scheduled", async () => {
 		mockDiscovery(agents);
 		const run = vi.spyOn(executorModule, "runSubprocess");
+		// The job cap queues spawns instead of failing them, so make registration itself throw.
 		const manager = createManager(1);
-		const filler = Promise.withResolvers<string>();
-		manager.register("bash", "filler", () => filler.promise, { id: "filler" });
+		vi.spyOn(manager, "register").mockImplementation(() => {
+			throw new Error("Async job manager is disposed");
+		});
 		const tool = await createTool(manager);
 		const result = await tool.execute("full", {
 			context: "ctx",
 			tasks: [{ name: "Worker", agent: "task", task: "Build." }],
 		});
-		filler.resolve("done");
 
 		expect(result.isError).toBe(true);
-		expect(taskText(result)).toContain("Background job limit");
+		expect(taskText(result)).toContain("Async job manager is disposed");
 		expect(run).not.toHaveBeenCalled();
 	});
 
